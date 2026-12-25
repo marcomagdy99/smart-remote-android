@@ -193,6 +193,13 @@ class SenatorClient(context: Context) {
         } catch (_: Exception) { null }
     }
 
+    /**
+     * Sends [payload] and returns the receiver's JSON reply.
+     *
+     * Returns null only when the receiver sent nothing that looks like a reply inside the
+     * timeouts. That is a failure, not an empty success: a rejected or ignored request looks
+     * exactly the same on the wire. A reply that arrives but cannot be parsed throws instead.
+     */
     private fun sendJsonReqSync(payload: String, idleWaitMs: Long = 220, maxWaitMs: Long = 1200): JSONArray? {
         val s = ensureConnected()
         val inp = s.getInputStream()
@@ -222,6 +229,20 @@ class SenatorClient(context: Context) {
         }
         inflater.end()
         return JSONArray(outStream.toString("UTF-8"))
+    }
+
+    /**
+     * Whether a reply says the receiver carried the request out. The receiver reports that with
+     * "success":"1" (as it does for request 1009) or with "Data":"1" (as it does for the PIN
+     * check on 1056); a reply carrying neither flag is treated as a rejection.
+     */
+    private fun replySucceeded(arr: JSONArray?): Boolean {
+        val obj = arr?.optJSONObject(0) ?: return false
+        for (key in arrayOf("success", "Success", "Data")) {
+            val v = obj.optString(key, "")
+            if (v.isNotEmpty()) return v == "1" || v.equals("true", ignoreCase = true)
+        }
+        return false
     }
 
     fun sendKey(keyName: String, onResult: (Result<Unit>) -> Unit) {
@@ -282,14 +303,25 @@ class SenatorClient(context: Context) {
 
     private fun sendEditReq(json: String, onResult: (Result<Unit>) -> Unit) {
         executor.execute {
-            try {
+            val reply = try {
                 sendJsonReqSync(json, 350, 1500)
-                cachedChannels = null
-                onResult(Result.success(Unit))
             } catch (e: Exception) {
                 closeSocket()
                 onResult(Result.failure(e))
+                return@execute
             }
+            if (reply == null) {
+                // Nothing came back, so the socket may be out of step with the receiver.
+                closeSocket()
+                onResult(Result.failure(Exception("Receiver did not answer the change request")))
+                return@execute
+            }
+            if (!replySucceeded(reply)) {
+                onResult(Result.failure(Exception("Receiver rejected the change")))
+                return@execute
+            }
+            cachedChannels = null
+            onResult(Result.success(Unit))
         }
     }
 
@@ -323,7 +355,16 @@ class SenatorClient(context: Context) {
                         put("ProgramId", serviceId); put("TvState", "0")
                     }))
                 }.toString()
-                sendJsonReqSync(j, 350, 1500)
+                val reply = sendJsonReqSync(j, 350, 1500)
+                if (reply == null) {
+                    closeSocket()
+                    onResult(Result.failure(Exception("Receiver did not answer the lock request")))
+                    return@execute
+                }
+                if (!replySucceeded(reply)) {
+                    onResult(Result.failure(Exception("Receiver rejected the lock change")))
+                    return@execute
+                }
                 onResult(Result.success(Unit))
             } catch (e: Exception) {
                 closeSocket()
