@@ -1011,6 +1011,31 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             .show()
     }
 
+    private data class PendingReminder(
+        val serviceId: String,
+        val chName: String,
+        val title: String,
+        val triggerAtMs: Long,
+        val label: String
+    )
+
+    private var pendingReminder: PendingReminder? = null
+    private val REMINDER_PERM_REQ = 2002
+
+    /**
+     * Reminders arrive as notifications, so POST_NOTIFICATIONS is requested at the moment the
+     * user taps the bell. A decline is respected: the reminder is not scheduled at all.
+     */
+    private fun scheduleReminder(serviceId: String, chName: String, title: String, triggerAtMs: Long, label: String) {
+        if (EpgReminderHelper.canPostNotifications(this)) {
+            EpgReminderHelper.schedule(this, serviceId, chName, title, triggerAtMs)
+            toast("Reminder set for $label")
+            return
+        }
+        pendingReminder = PendingReminder(serviceId, chName, title, triggerAtMs, label)
+        requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), REMINDER_PERM_REQ)
+    }
+
     private fun cycleSleepTimer() {
         sleepMinutes = when (sleepMinutes) { 0 -> 30; 30 -> 60; else -> 0 }
         if (sleepMinutes == 0) {
@@ -1046,6 +1071,17 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         if (requestCode == 2001 && grantResults.firstOrNull() == android.content.pm.PackageManager.PERMISSION_GRANTED) {
             RemoteNotifHelper.show(this)
             toast("Notification remote enabled")
+        }
+        if (requestCode == REMINDER_PERM_REQ) {
+            val reminder = pendingReminder
+            pendingReminder = null
+            if (reminder == null) return
+            if (grantResults.firstOrNull() == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                EpgReminderHelper.schedule(this, reminder.serviceId, reminder.chName, reminder.title, reminder.triggerAtMs)
+                toast("Reminder set for ${reminder.label}")
+            } else {
+                toast("Reminder not set - notifications are off for Smart Remote")
+            }
         }
     }
 
@@ -1519,8 +1555,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                                     .setTitle("Set Reminder")
                                     .setMessage("Remind me 5 min before:\n${ev.title} (${ev.start})?")
                                     .setPositiveButton("Remind") { _, _ ->
-                                        EpgReminderHelper.schedule(this, id, chName, ev.title, target.timeInMillis)
-                                        toast("Reminder set for ${ev.start}")
+                                        scheduleReminder(id, chName, ev.title, target.timeInMillis, ev.start)
                                     }
                                     .setNegativeButton("Cancel", null)
                                     .show()
