@@ -34,12 +34,18 @@ class SenatorClient(context: Context) {
     private val appCtx = context.applicationContext
     private val cacheFile = java.io.File(appCtx.filesDir, "channels_cache.json")
     private val prefs = appCtx.getSharedPreferences("remote_prefs", Context.MODE_PRIVATE)
+    // Commands (keys, zapping, edits) keep their own thread so a slow bulk read cannot queue
+    // ahead of them; the channel list and the EPG get a second one. Both share the receiver's
+    // single socket, so each request/response exchange is serialised by ioLock and the bulk
+    // reader releases it between chunks.
     private val executor = Executors.newSingleThreadExecutor()
-    private var sharedSocket: Socket? = null
-    private var connectedIp: String? = null
-    private var cachedChannels: List<ChannelItem>? = null
-    private var cachedSatellites: Map<Int, String> = emptyMap()
-    private var cachedTotal: Int = 0
+    private val bulkExecutor = Executors.newSingleThreadExecutor()
+    private val ioLock = Any()
+    @Volatile private var sharedSocket: Socket? = null
+    @Volatile private var connectedIp: String? = null
+    @Volatile private var cachedChannels: List<ChannelItem>? = null
+    @Volatile private var cachedSatellites: Map<Int, String> = emptyMap()
+    @Volatile private var cachedTotal: Int = 0
 
     var ip: String
         get() = prefs.getString("sen_ip", "192.168.1.3") ?: "192.168.1.3"
@@ -200,7 +206,10 @@ class SenatorClient(context: Context) {
      * timeouts. That is a failure, not an empty success: a rejected or ignored request looks
      * exactly the same on the wire. A reply that arrives but cannot be parsed throws instead.
      */
-    private fun sendJsonReqSync(payload: String, idleWaitMs: Long = 220, maxWaitMs: Long = 1200): JSONArray? {
+    private fun sendJsonReqSync(payload: String, idleWaitMs: Long = 220, maxWaitMs: Long = 1200): JSONArray? =
+        synchronized(ioLock) { sendJsonReqSyncLocked(payload, idleWaitMs, maxWaitMs) }
+
+    private fun sendJsonReqSyncLocked(payload: String, idleWaitMs: Long, maxWaitMs: Long): JSONArray? {
         val s = ensureConnected()
         val inp = s.getInputStream()
         // Drain any leftover bytes (e.g. login response)
@@ -260,8 +269,10 @@ class SenatorClient(context: Context) {
             var lastErr: Exception? = null
             for (attempt in 1..2) {
                 try {
-                    val s = ensureConnected()
-                    s.getOutputStream().apply { write(pkt); flush() }
+                    synchronized(ioLock) {
+                        val s = ensureConnected()
+                        s.getOutputStream().apply { write(pkt); flush() }
+                    }
                     onResult(Result.success(Unit))
                     return@execute
                 } catch (e: Exception) {
@@ -287,8 +298,10 @@ class SenatorClient(context: Context) {
             var lastErr: Exception? = null
             for (attempt in 1..2) {
                 try {
-                    val s = ensureConnected()
-                    s.getOutputStream().apply { write(pkt); flush() }
+                    synchronized(ioLock) {
+                        val s = ensureConnected()
+                        s.getOutputStream().apply { write(pkt); flush() }
+                    }
                     onResult(Result.success(Unit))
                     return@execute
                 } catch (e: Exception) {
@@ -416,7 +429,7 @@ class SenatorClient(context: Context) {
         forceRefresh: Boolean,
         onResult: (Result<Triple<List<ChannelItem>, Map<Int, String>, String?>>) -> Unit
     ) {
-        executor.execute {
+        bulkExecutor.execute {
             try {
                 if (!forceRefresh) {
                     val mem = cachedChannels ?: loadCache()?.also { (c, s) ->
@@ -497,7 +510,10 @@ class SenatorClient(context: Context) {
         }
     }
 
-    private fun sendBinaryReqSync(payload: String, idleWaitMs: Long = 600, maxWaitMs: Long = 3500): ByteArray {
+    private fun sendBinaryReqSync(payload: String, idleWaitMs: Long = 600, maxWaitMs: Long = 3500): ByteArray =
+        synchronized(ioLock) { sendBinaryReqSyncLocked(payload, idleWaitMs, maxWaitMs) }
+
+    private fun sendBinaryReqSyncLocked(payload: String, idleWaitMs: Long, maxWaitMs: Long): ByteArray {
         val s = ensureConnected()
         val inp = s.getInputStream()
         try {
@@ -657,7 +673,7 @@ class SenatorClient(context: Context) {
     }
 
     fun getEpgEvents(serviceId: String, onResult: (Result<List<EpgEvent>>) -> Unit) {
-        executor.execute {
+        bulkExecutor.execute {
             try {
                 val req = "{\"request\":\"5\",\"ProgramId\":\"$serviceId\"}"
                 val arr = sendJsonReqSync(req, 350, 2000)
