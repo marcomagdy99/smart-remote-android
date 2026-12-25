@@ -13,8 +13,6 @@ import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
 import android.speech.RecognizerIntent
 import android.text.Editable
 import android.text.TextWatcher
@@ -72,10 +70,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private val VOICE_REQ_CODE = 1001
     private val prefs by lazy { getSharedPreferences("remote_prefs", Context.MODE_PRIVATE) }
 
-    // Sleep timer
-    private val sleepHandler = Handler(Looper.getMainLooper())
+    // Sleep timer (the alarm itself lives in AlarmManager, so it survives the process)
     private var sleepMinutes: Int = 0
-    private var sleepRunnable: Runnable? = null
 
     // Shake to Mute (active only while app is open)
     private var sensorManager: SensorManager? = null
@@ -1016,22 +1012,33 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     }
 
     private fun cycleSleepTimer() {
-        sleepRunnable?.let { sleepHandler.removeCallbacks(it) }
         sleepMinutes = when (sleepMinutes) { 0 -> 30; 30 -> 60; else -> 0 }
         if (sleepMinutes == 0) {
+            SleepTimerHelper.cancel(this)
+            prefs.edit().remove("sleep_until_ms").remove("sleep_minutes").apply()
             sleepSubText.text = "Off"
             toast("Sleep timer canceled")
             return
         }
+        val triggerAt = System.currentTimeMillis() + sleepMinutes * 60_000L
+        prefs.edit().putLong("sleep_until_ms", triggerAt).putInt("sleep_minutes", sleepMinutes).apply()
+        SleepTimerHelper.schedule(this, triggerAt)
         sleepSubText.text = "${sleepMinutes}m left"
         toast("Sleep timer: $sleepMinutes min")
-        val r = Runnable {
-            sendTvKey("KEY_POWER"); sendSenKey("POWER")
-            sleepMinutes = 0; sleepSubText.text = "Off"
-            toast("Sleep timer: Powered off")
+    }
+
+    /** The alarm outlives the activity, so the label is rebuilt from the saved deadline. */
+    private fun refreshSleepLabel() {
+        val until = prefs.getLong("sleep_until_ms", 0L)
+        if (until > System.currentTimeMillis()) {
+            sleepMinutes = prefs.getInt("sleep_minutes", 30)
+            val left = ((until - System.currentTimeMillis() + 59_999L) / 60_000L).toInt().coerceAtLeast(1)
+            sleepSubText.text = "${left}m left"
+        } else {
+            if (until != 0L) prefs.edit().remove("sleep_until_ms").remove("sleep_minutes").apply()
+            sleepMinutes = 0
+            sleepSubText.text = "Off"
         }
-        sleepRunnable = r
-        sleepHandler.postDelayed(r, sleepMinutes * 60_000L)
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
@@ -2248,6 +2255,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     override fun onResume() {
         super.onResume()
         updateAccelListener()
+        refreshSleepLabel()
     }
 
     override fun onPause() {
