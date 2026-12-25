@@ -46,6 +46,8 @@ class SenatorClient(context: Context) {
     @Volatile private var cachedChannels: List<ChannelItem>? = null
     @Volatile private var cachedSatellites: Map<Int, String> = emptyMap()
     @Volatile private var cachedTotal: Int = 0
+    private val epgCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, List<EpgEvent>>>()
+    private val epgCacheTtlMs = 15 * 60_000L
 
     var ip: String
         get() = prefs.getString("sen_ip", "192.168.1.3") ?: "192.168.1.3"
@@ -670,6 +672,11 @@ class SenatorClient(context: Context) {
     }
 
     fun getEpgEvents(serviceId: String, onResult: (Result<List<EpgEvent>>) -> Unit) {
+        val cached = epgCache[serviceId]
+        if (cached != null && System.currentTimeMillis() - cached.first < epgCacheTtlMs) {
+            onResult(Result.success(cached.second))
+            return
+        }
         bulkExecutor.execute {
             try {
                 val req = "{\"request\":\"5\",\"ProgramId\":\"$serviceId\"}"
@@ -692,6 +699,7 @@ class SenatorClient(context: Context) {
                         }
                     }
                 }
+                if (events.isNotEmpty()) epgCache[serviceId] = System.currentTimeMillis() to events
                 onResult(Result.success(events))
             } catch (e: Exception) {
                 closeSocket()

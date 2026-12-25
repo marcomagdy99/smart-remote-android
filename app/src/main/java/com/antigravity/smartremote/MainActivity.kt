@@ -701,6 +701,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
         card.addView(makeRow(
             makeActionBtn("EPG", btnDark, cyan) { showCurrentEpg() },
+            makeActionBtn("🔎 EPG", btnDark, purple) { showEpgSearchSheet() },
             makeActionBtn("Now & Next", btnDark, cyan) { showNowAndNextDialog() },
             makeActionBtn("Signal", btnDark, textLight) { showSignalDialog() },
             makeActionBtn("TPs", btnDark, textLight) { showTransponders() },
@@ -1416,6 +1417,291 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 }
             }
         }
+    }
+
+    private fun showEpgSearchSheet() {
+        if (allChannels.isEmpty()) { toast("Load channels first"); return }
+        val dlg = android.app.Dialog(this)
+        dlg.requestWindowFeature(Window.FEATURE_NO_TITLE)
+
+        var cancelled = false
+        var scopePinnedOnly = false
+
+        val sheet = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                setColor(Color.parseColor("#0F172A"))
+                setStroke(dp(1), glassStroke)
+                val r = dp(22).toFloat()
+                cornerRadii = floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
+            }
+            setPadding(dp(16), dp(10), dp(16), dp(16))
+        }
+
+        // Drag handle
+        sheet.addView(View(this).apply {
+            background = glassCard(Color.parseColor("#334155"), Color.TRANSPARENT, 4, 0f)
+            layoutParams = LinearLayout.LayoutParams(dp(42), dp(4)).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                bottomMargin = dp(12)
+            }
+        })
+
+        // Header
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(2), 0, dp(2), dp(10))
+        }
+        header.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            addView(TextView(this@MainActivity).apply {
+                text = "Search 7-Day EPG"
+                textSize = 17f; setTextColor(textLight); setTypeface(null, Typeface.BOLD)
+            })
+            addView(TextView(this@MainActivity).apply {
+                text = "Find a match, movie, or show across channels"
+                textSize = 11.5f; setTextColor(textMuted)
+            })
+        })
+        header.addView(TextView(this).apply {
+            text = "✕"; textSize = 15f; setTextColor(textMuted); gravity = Gravity.CENTER
+            background = glassCard(Color.parseColor("#1E293B"), glassStroke, 20)
+            layoutParams = LinearLayout.LayoutParams(dp(34), dp(34))
+            setOnClickListener { dlg.dismiss() }
+        })
+        sheet.addView(header)
+
+        // Search input + Search button
+        val searchRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8)
+            }
+        }
+        val queryInput = EditText(this).apply {
+            hint = "Match, movie, or show name..."
+            setHintTextColor(textMuted)
+            setTextColor(textLight)
+            textSize = 14f
+            isSingleLine = true
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH
+            background = glassCard(btnDark, glassStroke, 10)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            layoutParams = LinearLayout.LayoutParams(0, dp(44), 1f).apply { marginEnd = dp(8) }
+        }
+        val searchBtn = makeActionBtn("Search", cyan, bgBot) {}.apply {
+            layoutParams = LinearLayout.LayoutParams(dp(84), dp(44))
+        }
+        searchRow.addView(queryInput)
+        searchRow.addView(searchBtn)
+        sheet.addView(searchRow)
+
+        // Scope pills
+        val scopeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8)
+            }
+        }
+        val statusText = TextView(this).apply {
+            text = "Ready • Scans up to 40 EPG channels (cached 15 min)"
+            textSize = 11.5f; setTextColor(textMuted)
+            setPadding(dp(2), 0, dp(2), dp(8))
+        }
+        val allPill = makeActionBtn("EPG Channels (40)", cyan, bgBot) {}.apply {
+            textSize = 11.5f
+            layoutParams = LinearLayout.LayoutParams(0, dp(34), 1f).apply { marginEnd = dp(6) }
+        }
+        val favPill = makeActionBtn("Pinned & Fav", btnDark, textMuted) {}.apply {
+            textSize = 11.5f
+            layoutParams = LinearLayout.LayoutParams(0, dp(34), 1f)
+        }
+        fun updatePills() {
+            allPill.background = glassCard(if (!scopePinnedOnly) cyan else btnDark, if (!scopePinnedOnly) cyan else glassStroke, 10)
+            allPill.setTextColor(if (!scopePinnedOnly) bgBot else textMuted)
+            favPill.background = glassCard(if (scopePinnedOnly) cyan else btnDark, if (scopePinnedOnly) cyan else glassStroke, 10)
+            favPill.setTextColor(if (scopePinnedOnly) bgBot else textMuted)
+        }
+        allPill.setOnClickListener { scopePinnedOnly = false; updatePills() }
+        favPill.setOnClickListener { scopePinnedOnly = true; updatePills() }
+        scopeRow.addView(allPill)
+        scopeRow.addView(favPill)
+        sheet.addView(scopeRow)
+        sheet.addView(statusText)
+
+        // Results list
+        val resultsBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val maxListH = (resources.displayMetrics.heightPixels * 0.48).toInt()
+        val scroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, maxListH)
+            addView(resultsBox)
+        }
+        sheet.addView(scroll)
+
+        val dayFmt = java.text.SimpleDateFormat("EEE", java.util.Locale.ENGLISH)
+        val nowCal = java.util.Calendar.getInstance()
+        val nowMin = nowCal.get(java.util.Calendar.HOUR_OF_DAY) * 60 + nowCal.get(java.util.Calendar.MINUTE)
+
+        fun addResultCard(ch: ChannelItem, ev: EpgEvent) {
+            val isLive = ev.dayIndex == 0 && isNowPlaying(ev, nowMin)
+            val dayLabel = if (ev.dayIndex == 0) "Today" else {
+                val dc = java.util.Calendar.getInstance().apply { add(java.util.Calendar.DAY_OF_YEAR, ev.dayIndex) }
+                dayFmt.format(dc.time)
+            }
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = glassCard(if (isLive) Color.parseColor("#132A3E") else btnDark, if (isLive) cyan else glassStroke, 12)
+                setPadding(dp(10), dp(9), dp(10), dp(9))
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(7)
+                }
+            }
+            row.addView(makeChannelLogoView(ch.name).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(36), dp(36)).apply { marginEnd = dp(10) }
+            })
+            val info = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) }
+            }
+            info.addView(TextView(this).apply {
+                text = ev.title
+                textSize = 13.5f; setTypeface(null, Typeface.BOLD); setTextColor(textLight)
+                maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END
+            })
+            info.addView(TextView(this).apply {
+                text = "${ch.name} (#${ch.num}) • $dayLabel ${ev.start}–${ev.end}" + (if (isLive) " • ● LIVE" else "")
+                textSize = 11f; setTextColor(if (isLive) cyan else textMuted)
+                setPadding(0, dp(2), 0, 0)
+            })
+            row.addView(info)
+
+            val btns = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.END }
+            val goBtn = makeActionBtn("Go", cyan, bgBot) {
+                senator.switchChannel(ch.id) { res ->
+                    runOnUiThread {
+                        if (res.isSuccess) {
+                            currentServiceId = ch.id
+                            pushRecent(ch.id, ch.name)
+                            updateNowPlaying()
+                            toast("Switched to ${ch.name}")
+                            dlg.dismiss()
+                        } else {
+                            toast("Zap failed: ${res.exceptionOrNull()?.message}")
+                        }
+                    }
+                }
+            }.apply {
+                textSize = 11f; setPadding(dp(10), 0, dp(10), 0)
+                layoutParams = LinearLayout.LayoutParams(dp(64), dp(30))
+            }
+            btns.addView(goBtn)
+
+            if (!isLive) {
+                val stMin = parseHHMM(ev.start)
+                if (stMin != null) {
+                    val target = java.util.Calendar.getInstance().apply {
+                        add(java.util.Calendar.DAY_OF_YEAR, ev.dayIndex)
+                        set(java.util.Calendar.HOUR_OF_DAY, stMin / 60)
+                        set(java.util.Calendar.MINUTE, stMin % 60)
+                        set(java.util.Calendar.SECOND, 0)
+                        add(java.util.Calendar.MINUTE, -5)
+                    }
+                    if (target.timeInMillis > System.currentTimeMillis()) {
+                        btns.addView(makeActionBtn("🔔", Color.parseColor("#2A2618"), Color.parseColor("#FACC15")) {
+                            scheduleReminder(ch.id, ch.name, ev.title, target.timeInMillis, "$dayLabel ${ev.start}")
+                        }.apply {
+                            textSize = 12f
+                            layoutParams = LinearLayout.LayoutParams(dp(64), dp(28)).apply { topMargin = dp(4) }
+                        })
+                    }
+                }
+            }
+            row.addView(btns)
+            resultsBox.addView(row)
+        }
+
+        fun runSearch() {
+            val q = queryInput.text.toString().trim()
+            if (q.length < 2) { toast("Type at least 2 characters"); return }
+            resultsBox.removeAllViews()
+            cancelled = false
+
+            val pinnedIds = getPinnedList().map { it.first }.toSet()
+            val curSat = allChannels.firstOrNull { it.id == currentServiceId }?.satIndex
+            val candidates = if (scopePinnedOnly) {
+                allChannels.filter { it.id in pinnedIds || it.favBit > 0 }.distinctBy { it.id }
+            } else {
+                val epgOnly = allChannels.filter { it.epg }
+                val ordered = epgOnly.sortedBy {
+                    when {
+                        it.id in pinnedIds -> 0
+                        it.favBit > 0 -> 1
+                        curSat != null && it.satIndex == curSat -> 2
+                        else -> 3
+                    }
+                }
+                ordered.take(40)
+            }
+            if (candidates.isEmpty()) {
+                statusText.text = "No matching channels to scan"
+                return
+            }
+
+            var idx = 0
+            var found = 0
+            fun stepNext() {
+                if (cancelled) return
+                if (idx >= candidates.size) {
+                    statusText.text = "Done • $found match${if (found == 1) "" else "es"} across ${candidates.size} channels"
+                    if (found == 0) {
+                        resultsBox.addView(TextView(this).apply {
+                            text = "No programs matched \"$q\"."
+                            textSize = 13f; setTextColor(textMuted); gravity = Gravity.CENTER
+                            setPadding(dp(8), dp(24), dp(8), dp(24))
+                        })
+                    }
+                    return
+                }
+                val ch = candidates[idx++]
+                statusText.text = "Scanning $idx/${candidates.size} (${ch.name}) • $found found..."
+                senator.getEpgEvents(ch.id) { res ->
+                    runOnUiThread {
+                        if (cancelled) return@runOnUiThread
+                        val evs = res.getOrDefault(emptyList())
+                        for (ev in evs) {
+                            if (ev.title.contains(q, ignoreCase = true)) {
+                                found++
+                                addResultCard(ch, ev)
+                            }
+                        }
+                        stepNext()
+                    }
+                }
+            }
+            stepNext()
+        }
+
+        searchBtn.setOnClickListener { runSearch() }
+        queryInput.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH) {
+                runSearch(); true
+            } else false
+        }
+        dlg.setOnDismissListener { cancelled = true }
+
+        dlg.setContentView(sheet, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        dlg.window?.apply {
+            setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+            setGravity(Gravity.BOTTOM)
+            setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            setDimAmount(0.65f)
+        }
+        dlg.show()
     }
 
     private fun showCurrentEpg() {
