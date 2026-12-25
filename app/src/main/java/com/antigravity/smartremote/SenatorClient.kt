@@ -81,11 +81,7 @@ class SenatorClient(context: Context) {
         "YOUTUBE" to 81
     )
 
-    private fun formatPacket(payload: String): ByteArray {
-        val bytes = payload.toByteArray(Charsets.UTF_8)
-        val header = "Start%07dEnd".format(bytes.size).toByteArray(Charsets.UTF_8)
-        return header + bytes
-    }
+    private fun formatPacket(payload: String): ByteArray = SenatorProtocol.formatPacket(payload)
 
     private fun closeSocket() {
         try { sharedSocket?.close() } catch (_: Exception) {}
@@ -127,21 +123,9 @@ class SenatorClient(context: Context) {
                 if (n > 0) {
                     baos.write(buf, 0, n)
                     lastRead = System.currentTimeMillis()
-                    if (expectedTotal < 0 && baos.size() >= 16) {
-                        val head = baos.toByteArray()
-                        // STB -> PHONE frames start with "GCDH" + uint32 LE payload length + 8 bytes metadata
-                        for (i in 0..(head.size - 16)) {
-                            if (head[i] == 'G'.code.toByte() && head[i + 1] == 'C'.code.toByte() &&
-                                head[i + 2] == 'D'.code.toByte() && head[i + 3] == 'H'.code.toByte()
-                            ) {
-                                val len = (head[i + 4].toInt() and 0xFF) or
-                                    ((head[i + 5].toInt() and 0xFF) shl 8) or
-                                    ((head[i + 6].toInt() and 0xFF) shl 16) or
-                                    ((head[i + 7].toInt() and 0xFF) shl 24)
-                                if (len in 0..20_000_000) expectedTotal = i + 16 + len
-                                break
-                            }
-                        }
+                    if (expectedTotal < 0 && baos.size() >= SenatorProtocol.FRAME_HEADER_SIZE) {
+                        val total = SenatorProtocol.expectedTotal(baos.toByteArray())
+                        if (total > 0) expectedTotal = total
                     }
                     if (expectedTotal > 0 && baos.size() >= expectedTotal) break
                 } else if (n < 0) {
@@ -698,10 +682,8 @@ class SenatorClient(context: Context) {
                         val evs = daily.optJSONObject(d)?.optJSONArray("event_list") ?: continue
                         for (e in 0 until minOf(evs.length(), 30)) {
                             val ev = evs.optJSONObject(e) ?: continue
-                            val rawSt = ev.optString("event_start_time", "")
-                            val rawEn = ev.optString("event_end_time", "")
-                            val st = if (rawSt.length == 4) "${rawSt.substring(0, 2)}:${rawSt.substring(2)}" else rawSt
-                            val en = if (rawEn.length == 4) "${rawEn.substring(0, 2)}:${rawEn.substring(2)}" else rawEn
+                            val st = SenatorProtocol.parseEpgTime(ev.optString("event_start_time", ""))
+                            val en = SenatorProtocol.parseEpgTime(ev.optString("event_end_time", ""))
                             val contentArr = ev.optJSONArray("event_content_list")
                             val content = contentArr?.optJSONObject(0)
                             val title = content?.optString("event_title", "")?.trim().orEmpty()
