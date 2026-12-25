@@ -24,15 +24,20 @@ Native Android remote control app for **Samsung Smart TV** (Tizen WebSocket + UP
 
 ## Setup
 
-1. Open the project in **Android Studio** (or build with Gradle 8.7 + JDK 17 + Android SDK 34).
-2. Run:
+1. Open the project in **Android Studio**, or build from the command line with JDK 17 and Android SDK 34 (platform 34 + build-tools 34.0.0). The Gradle wrapper pins Gradle 8.7, so no global Gradle install is needed.
+2. Build the debug APK and run the unit tests:
    ```bash
-   gradle assembleDebug
+   ./gradlew assembleDebug
+   ./gradlew testDebugUnitTest
    ```
 3. On first launch, go to **Settings** and enter your TV IP and Receiver IP (or tap **Auto-Find IPs**). Accept the pairing prompt on your Samsung TV — the pairing token and MAC address are saved locally in `SharedPreferences`.
+
+CI runs `./gradlew assembleDebug` and `./gradlew testDebugUnitTest` on every push and pull request (`.github/workflows/android.yml`).
 
 ## Notes
 
 - Personal device pairing tokens and MAC addresses have been removed from this repository.
 - Live streaming (`Watch on Phone`) outputs raw HTTP MPEG-TS, so use **VLC** or **MX Player** instead of the default Android video player.
 - Only one G-MScreen TCP client can connect to the receiver at a time; close the official mobile app while using Smart Remote.
+- `app/src/test/` covers the pure protocol pieces (request framing, the `GCDH` length parse, EPG time stamps); they run on the JVM and need no device.
+- Sleep timer and EPG reminders use `AlarmManager`, so they still fire after Android reclaims the app. EPG reminders use exact alarms where the OS allows them, and are re-armed after a reboot.
