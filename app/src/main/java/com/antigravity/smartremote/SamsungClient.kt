@@ -357,22 +357,61 @@ class SamsungClient(private val context: Context) {
     fun wakeOnLan(macStr: String = mac, onResult: (Result<Unit>) -> Unit) {
         Thread {
             try {
-                val macBytes = macStr.split(":", "-").map { it.toInt(16).toByte() }.toByteArray()
+                val macBytes = macStr.split(":", "-")
+                    .filter { it.isNotEmpty() }
+                    .map { it.toInt(16).toByte() }
+                    .toByteArray()
+                if (macBytes.size != 6) {
+                    onResult(Result.failure(Exception("No TV MAC address saved yet")))
+                    return@Thread
+                }
                 val packet = ByteArray(6 + 16 * 6)
                 for (i in 0 until 6) packet[i] = 0xFF.toByte()
                 for (i in 0 until 16) System.arraycopy(macBytes, 0, packet, 6 + i * 6, 6)
 
+                val targets = wolBroadcastAddresses()
+                if (targets.isEmpty()) {
+                    onResult(Result.failure(Exception("No broadcast address on this network")))
+                    return@Thread
+                }
+                var sent = 0
                 java.net.DatagramSocket().use { sock ->
                     sock.broadcast = true
-                    for (host in listOf("255.255.255.255", "192.168.1.255")) {
-                        val addr = java.net.InetAddress.getByName(host)
-                        sock.send(java.net.DatagramPacket(packet, packet.size, addr, 9))
+                    for (addr in targets) {
+                        try {
+                            sock.send(java.net.DatagramPacket(packet, packet.size, addr, 9))
+                            sent++
+                        } catch (_: Exception) {}
                     }
                 }
-                onResult(Result.success(Unit))
+                if (sent > 0) onResult(Result.success(Unit))
+                else onResult(Result.failure(Exception("Wake packet could not be sent")))
             } catch (e: Exception) {
                 onResult(Result.failure(e))
             }
         }.start()
+    }
+
+    /**
+     * The directed broadcast of every active IPv4 interface, plus the limited broadcast as a
+     * fallback, instead of a hardcoded 192.168.1.255 that only matched one subnet.
+     */
+    private fun wolBroadcastAddresses(): List<java.net.InetAddress> {
+        val out = LinkedHashSet<java.net.InetAddress>()
+        try {
+            val ifaces = java.net.NetworkInterface.getNetworkInterfaces()
+            while (ifaces.hasMoreElements()) {
+                val iface = ifaces.nextElement()
+                if (!iface.isUp || iface.isLoopback) continue
+                for (ia in iface.interfaceAddresses) {
+                    val b = ia.broadcast ?: continue
+                    if (b is java.net.Inet4Address) out.add(b)
+                }
+            }
+        } catch (_: Exception) {}
+        try {
+            out.add(java.net.InetAddress.getByName("255.255.255.255"))
+        } catch (_: Exception) {}
+        return out.toList()
     }
 }

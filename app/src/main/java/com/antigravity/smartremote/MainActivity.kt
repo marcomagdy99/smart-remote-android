@@ -384,7 +384,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         macrosRow.addView(makeMacroCard("⚡ Wake TV", "Turn on TV (WoL)", cyan) {
             toast("Sending Wake-on-LAN...")
             tv.wakeOnLan { res ->
-                runOnUiThread { toast(if (res.isSuccess) "Wake signal sent" else "WoL error") }
+                runOnUiThread { toast(if (res.isSuccess) "Wake signal sent" else "WoL failed: ${res.exceptionOrNull()?.message}") }
             }
         }.apply { (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(8) })
 
@@ -2259,7 +2259,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private fun autoDiscoverIps() {
         toast("Scanning network...")
         Thread {
-            var foundTv: String? = null; var foundSen: String? = null
+            // SSDP only narrows the field: what a responder says about itself is a hint, never
+            // proof of what the device is, so each candidate is probed on the port this app
+            // would actually talk to before it is accepted.
+            val tvCandidates = LinkedHashSet<String>()
+            val senCandidates = LinkedHashSet<String>()
             try {
                 val msg = ("M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: ssdp:all\r\n\r\n").toByteArray()
                 java.net.DatagramSocket().use { sock ->
@@ -2270,21 +2274,72 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                         try {
                             val pkt = java.net.DatagramPacket(buf, buf.size); sock.receive(pkt)
                             val txt = String(pkt.data, 0, pkt.length); val host = pkt.address.hostAddress ?: continue
-                            if (txt.contains("Samsung", ignoreCase = true)) foundTv = host
-                            else if (txt.contains("49152", true) || txt.contains("UPnP/1.0", true)) {
-                                if (host != foundTv && foundSen == null) foundSen = host
-                            }
+                            if (txt.contains("Samsung", ignoreCase = true)) tvCandidates.add(host)
+                            else if (txt.contains("49152", true) || txt.contains("UPnP/1.0", true)) senCandidates.add(host)
                         } catch (_: Exception) { break }
                     }
                 }
             } catch (_: Exception) {}
+
+            val foundTv = tvCandidates.firstOrNull { probeTvApi(it) }
+            val foundSen = senCandidates.firstOrNull { probeSenatorPort(it) }
+            val tvStillWorks = probeTvApi(tv.ip)
+            val senStillWorks = probeSenatorPort(senator.ip)
             runOnUiThread {
-                if (foundTv != null) { tv.ip = foundTv!!; if (::tvIpInput.isInitialized) tvIpInput.setText(tv.ip) }
-                if (foundSen != null) { senator.ip = foundSen!!; if (::senIpInput.isInitialized) senIpInput.setText(senator.ip) }
+                val notes = mutableListOf<String>()
+                when {
+                    foundTv == null -> notes.add("TV: not found")
+                    foundTv == tv.ip -> notes.add("TV: ${tv.ip}")
+                    tvStillWorks -> notes.add("TV: kept ${tv.ip} (${foundTv} also answers)")
+                    else -> {
+                        tv.ip = foundTv
+                        if (::tvIpInput.isInitialized) tvIpInput.setText(tv.ip)
+                        notes.add("TV: ${tv.ip}")
+                    }
+                }
+                when {
+                    foundSen == null -> notes.add("Receiver: not found")
+                    foundSen == senator.ip -> notes.add("Receiver: ${senator.ip}")
+                    senStillWorks -> notes.add("Receiver: kept ${senator.ip} (${foundSen} also answers)")
+                    else -> {
+                        senator.ip = foundSen
+                        if (::senIpInput.isInitialized) senIpInput.setText(senator.ip)
+                        notes.add("Receiver: ${senator.ip}")
+                    }
+                }
                 refreshStatus()
-                toast(if (foundTv != null || foundSen != null) "Found TV=${tv.ip}, Sen=${senator.ip}" else "No new devices found")
+                toast(notes.joinToString(" • "))
             }
         }.start()
+    }
+
+    /** A Samsung TV answers its REST API on 8001 and names itself in the device block. */
+    private fun probeTvApi(host: String): Boolean {
+        return try {
+            val conn = java.net.URL("http://$host:8001/api/v2/").openConnection() as java.net.HttpURLConnection
+            conn.connectTimeout = 800
+            conn.readTimeout = 1200
+            conn.requestMethod = "GET"
+            val body = try {
+                conn.inputStream.bufferedReader().use { it.readText() }
+            } finally {
+                conn.disconnect()
+            }
+            val dev = org.json.JSONObject(body).optJSONObject("device") ?: return false
+            dev.optString("type", "").contains("Samsung", true) ||
+                dev.optString("manufacturer", "").contains("Samsung", true)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /** The receiver listens on TCP 20000, so a completed connect is the only proof it is one. */
+    private fun probeSenatorPort(host: String): Boolean {
+        return try {
+            java.net.Socket().use { it.connect(java.net.InetSocketAddress(host, 20000), 800); true }
+        } catch (_: Exception) {
+            false
+        }
     }
 
     override fun onResume() {
