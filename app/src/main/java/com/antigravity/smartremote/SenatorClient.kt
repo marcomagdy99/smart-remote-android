@@ -413,7 +413,7 @@ class SenatorClient(context: Context) {
                 if (obj != null) {
                     val ver = obj.optString("SoftwareVersion", "?")
                     val ch = obj.optInt("ChannelNum", 0)
-                    cachedTotal = ch
+                    if (ch > 0) cachedTotal = ch
                     onResult(Result.success("v$ver • $ch channels"))
                 } else {
                     onResult(Result.success("Connected"))
@@ -452,6 +452,12 @@ class SenatorClient(context: Context) {
                     total = infoArr?.optJSONObject(0)?.optInt("ChannelNum", 0) ?: total
                     cachedTotal = total
                 }
+                if (total <= 0) {
+                    // A request 14 that never answered used to fall through here and report an
+                    // empty list as a successful load.
+                    onResult(Result.failure(Exception("Receiver did not report a channel count")))
+                    return@execute
+                }
 
                 // 2. Satellites
                 val satArr = sendJsonReqSync("{\"request\":\"22\"}", 220, 1200)
@@ -472,29 +478,36 @@ class SenatorClient(context: Context) {
                     val to = minOf(total - 1, from + step - 1)
                     val req = "{\"request\":\"0\",\"FromIndex\":\"$from\",\"ToIndex\":\"$to\"}"
                     val chunk = sendJsonReqSync(req, 200, 1600)
-                    if (chunk != null) {
-                        for (i in 0 until chunk.length()) {
-                            val ch = chunk.getJSONObject(i)
-                            val sid = ch.optString("ServiceID", "0000")
-                            val satIdx = sid.take(4).toIntOrNull() ?: -1
-                            val idx = ch.optInt("ServiceIndex", from + i)
-                            list.add(
-                                ChannelItem(
-                                    index = idx,
-                                    num = idx + 1,
-                                    id = sid,
-                                    name = ch.optString("ServiceName", "CH ${idx + 1}"),
-                                    satIndex = satIdx,
-                                    hd = ch.optInt("HD", 0) == 1,
-                                    scramble = ch.optInt("Scramble", 0) == 1,
-                                    favBit = ch.optInt("FavBit", 0),
-                                    epg = ch.optInt("EPG", 0) == 1
-                                )
+                    if (chunk == null) {
+                        // A skipped chunk used to be cached as if it were the whole list, and the
+                        // short list then became the truth on the next launch.
+                        closeSocket()
+                        onResult(Result.failure(Exception(
+                            "Channel list incomplete: receiver did not answer rows $from-$to")))
+                        return@execute
+                    }
+                    for (i in 0 until chunk.length()) {
+                        val ch = chunk.getJSONObject(i)
+                        val sid = ch.optString("ServiceID", "0000")
+                        val satIdx = sid.take(4).toIntOrNull() ?: -1
+                        val idx = ch.optInt("ServiceIndex", from + i)
+                        list.add(
+                            ChannelItem(
+                                index = idx,
+                                num = idx + 1,
+                                id = sid,
+                                name = ch.optString("ServiceName", "CH ${idx + 1}"),
+                                satIndex = satIdx,
+                                hd = ch.optInt("HD", 0) == 1,
+                                scramble = ch.optInt("Scramble", 0) == 1,
+                                favBit = ch.optInt("FavBit", 0),
+                                epg = ch.optInt("EPG", 0) == 1
                             )
-                        }
+                        )
                     }
                     from += step
                 }
+                // Every chunk answered, so this is the whole list and safe to cache.
                 cachedChannels = list
                 if (list.isNotEmpty()) saveCache(list, satMap)
 
