@@ -433,6 +433,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         ))
         tvCard.addView(makeAppRow(
             makeAppBtn("YouTube", R.drawable.ic_yt) { launchTvApp("111299001912", "YouTube") },
+            makeAppBtn("TizenTube", R.drawable.ic_tizentube) { launchTvApp("Ha1vWFG0bV.TizenTubeStandalone", "TizenTube") },
             makeAppBtn("Netflix", R.drawable.ic_nf) { launchTvApp("3201907018807", "Netflix") },
             makeAppBtn("Prime", R.drawable.ic_prime) { launchTvApp("3201910019365", "Prime Video") },
             makeAppBtn("Shahid", R.drawable.ic_shahid_real) { launchTvApp("111477000821", "Shahid") }
