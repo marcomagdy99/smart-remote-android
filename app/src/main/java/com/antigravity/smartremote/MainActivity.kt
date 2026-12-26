@@ -78,6 +78,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     // Sleep timer (the alarm itself lives in AlarmManager, so it survives the process)
     private var sleepMinutes: Int = 0
 
+    // Mute TV during calls (settings checkbox; permission requested on enable only)
+    private var callMuteChk: CheckBox? = null
+    private var suppressCallMuteListener = false
+
     // Shake to Mute (active only while app is open)
     private var sensorManager: SensorManager? = null
     private var accelSensor: Sensor? = null
@@ -163,6 +167,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         switchNav(0)
         refreshStatus()
         if (prefs.getBoolean("notif_remote_enabled", false)) RemoteNotifHelper.show(this)
+        // Restore a TV volume ducked for a call that ended while we were not running.
+        CallMuteController.reconcile(this)
         handleShareIntent(intent)
     }
 
@@ -896,7 +902,40 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 toast(if (checked) "Shake to Mute enabled" else "Shake to Mute disabled")
             }
         }
-        card.addView(shakeChk.apply { setPadding(0, dp(4), 0, dp(12)) })
+        card.addView(shakeChk.apply { setPadding(0, dp(4), 0, dp(4)) })
+        val callMuteCheck = CheckBox(this).apply {
+            text = "Mute TV during calls"
+            setTextColor(textLight)
+            isChecked = CallMuteController.isEnabled(this@MainActivity) &&
+                CallMuteController.hasPermission(this@MainActivity)
+            setOnCheckedChangeListener { _, checked ->
+                if (suppressCallMuteListener) return@setOnCheckedChangeListener
+                if (checked) {
+                    if (CallMuteController.hasPermission(this@MainActivity)) {
+                        CallMuteController.setEnabled(this@MainActivity, true)
+                        toast("TV will mute during phone calls")
+                    } else {
+                        // Permission is asked only now, when the feature is turned on.
+                        requestPermissions(
+                            arrayOf(android.Manifest.permission.READ_PHONE_STATE), 2002
+                        )
+                    }
+                } else {
+                    CallMuteController.setEnabled(this@MainActivity, false)
+                    toast("Mute during calls off")
+                }
+            }
+        }
+        callMuteChk = callMuteCheck
+        card.addView(callMuteCheck.apply { setPadding(0, dp(4), 0, dp(2)) })
+        card.addView(TextView(this).apply {
+            text = "Lowers TV volume to 0 when a phone call rings or starts and " +
+                "restores it after. Needs the Phone permission to detect call state " +
+                "only; caller numbers are never read or stored. WhatsApp/VoIP " +
+                "calls are not covered."
+            textSize = 11f; setTextColor(textMuted)
+            setPadding(dp(28), 0, 0, dp(12))
+        })
         card.addView(TextView(this).apply {
             text = "App Style"; textSize = 12f; setTextColor(textMuted)
             setPadding(0, dp(4), 0, dp(6))
@@ -1122,6 +1161,17 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == 2002) {
+            if (grantResults.firstOrNull() == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                CallMuteController.setEnabled(this, true)
+                toast("TV will mute during phone calls")
+            } else {
+                suppressCallMuteListener = true
+                callMuteChk?.isChecked = false
+                suppressCallMuteListener = false
+                toast("Mute during calls needs the Phone permission to detect calls")
+            }
+        }
         if (requestCode == 2001 && grantResults.firstOrNull() == android.content.pm.PackageManager.PERMISSION_GRANTED) {
             RemoteNotifHelper.show(this)
             toast("Notification remote enabled")

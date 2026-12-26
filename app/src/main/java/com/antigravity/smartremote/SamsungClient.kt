@@ -21,13 +21,19 @@ import javax.net.ssl.X509TrustManager
  */
 private typealias WsAction = (WebSocket, (Result<Unit>) -> Unit) -> Unit
 
-class SamsungClient(private val context: Context) {
+class SamsungClient(
+    private val context: Context,
+    // Lets call-mute restore the exact TV it ducked even if the saved address changed
+    // during the call. Null means the user's configured address.
+    private val ipOverride: String? = null
+) {
     private val prefs = context.getSharedPreferences("remote_prefs", Context.MODE_PRIVATE)
     private val secretStore = SecretStore(context)
 
     var ip: String
-        get() = prefs.getString("tv_ip", "192.168.1.2") ?: "192.168.1.2"
+        get() = ipOverride ?: prefs.getString("tv_ip", "192.168.1.2") ?: "192.168.1.2"
         set(value) {
+            if (ipOverride != null) return
             val changed = value != ip
             prefs.edit().putString("tv_ip", value).apply()
             // Pending keys were aimed at the old TV; fail them instead of replaying them
@@ -521,9 +527,21 @@ class SamsungClient(private val context: Context) {
 
     fun getVolume(onResult: (Result<Int>) -> Unit) {
         val targetIp = ip
-        Thread {
-            val result = try {
-                val soap = """<?xml version="1.0" encoding="utf-8"?>
+        Thread { onResult(getVolumeBlocking(targetIp)) }.start()
+    }
+
+    fun setVolume(vol: Int, onResult: (Result<Int>) -> Unit) {
+        val targetIp = ip
+        Thread { onResult(setVolumeBlocking(targetIp, vol)) }.start()
+    }
+
+    /**
+     * Blocking volume read for the call-mute controller, which serializes its work on
+     * one thread. [timeoutMs] bounds the whole call so a dead TV cannot hold a
+     * broadcast receiver open; the UI path keeps the normal HTTP timeouts.
+     */
+    fun getVolumeBlocking(targetIp: String = ip, timeoutMs: Long = 8_000): Result<Int> {
+        val soap = """<?xml version="1.0" encoding="utf-8"?>
 <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
   <s:Body>
     <u:GetVolume xmlns:u="urn:schemas-upnp-org:service:RenderingControl:1">
@@ -531,30 +549,19 @@ class SamsungClient(private val context: Context) {
     </u:GetVolume>
   </s:Body>
 </s:Envelope>"""
-                val req = Request.Builder()
-                    .url("http://$targetIp:9197/upnp/control/RenderingControl1")
-                    .addHeader("SOAPACTION", "\"urn:schemas-upnp-org:service:RenderingControl:1#GetVolume\"")
-                    .post(soap.toRequestBody("text/xml; charset=utf-8".toMediaType()))
-                    .build()
-                httpClient.newCall(req).execute().use { resp ->
-                    val body = resp.body?.string() ?: ""
-                    val volume = if (resp.isSuccessful) Reliability.parseVolume(body) else null
-                    if (volume != null) Result.success(volume)
-                    else Result.failure(Exception("TV did not report a volume (HTTP ${resp.code})"))
-                }
-            } catch (e: Exception) {
-                Result.failure(e)
-            }
-            onResult(result)
-        }.start()
+        return try {
+            val (code, body) = volumeSoap(targetIp, "GetVolume", soap, timeoutMs)
+            val volume = if (code in 200..299) Reliability.parseVolume(body) else null
+            if (volume != null) Result.success(volume)
+            else Result.failure(Exception("TV did not report a volume (HTTP $code)"))
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
     }
 
-    fun setVolume(vol: Int, onResult: (Result<Int>) -> Unit) {
-        val targetIp = ip
-        Thread {
-            val result = try {
-                val clamped = vol.coerceIn(0, 100)
-                val soap = """<?xml version="1.0" encoding="utf-8"?>
+    fun setVolumeBlocking(targetIp: String = ip, vol: Int, timeoutMs: Long = 8_000): Result<Int> {
+        val clamped = vol.coerceIn(0, 100)
+        val soap = """<?xml version="1.0" encoding="utf-8"?>
 <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
   <s:Body>
     <u:SetVolume xmlns:u="urn:schemas-upnp-org:service:RenderingControl:1">
@@ -562,20 +569,29 @@ class SamsungClient(private val context: Context) {
     </u:SetVolume>
   </s:Body>
 </s:Envelope>"""
-                val req = Request.Builder()
-                    .url("http://$targetIp:9197/upnp/control/RenderingControl1")
-                    .addHeader("SOAPACTION", "\"urn:schemas-upnp-org:service:RenderingControl:1#SetVolume\"")
-                    .post(soap.toRequestBody("text/xml; charset=utf-8".toMediaType()))
-                    .build()
-                httpClient.newCall(req).execute().use { resp ->
-                    if (resp.isSuccessful) Result.success(clamped)
-                    else Result.failure(Exception("HTTP ${resp.code}"))
-                }
-            } catch (e: Exception) {
-                Result.failure(e)
-            }
-            onResult(result)
-        }.start()
+        return try {
+            val (code, _) = volumeSoap(targetIp, "SetVolume", soap, timeoutMs)
+            if (code in 200..299) Result.success(clamped)
+            else Result.failure(Exception("HTTP $code"))
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    private fun volumeSoap(
+        targetIp: String, action: String, soap: String, timeoutMs: Long
+    ): Pair<Int, String> {
+        val callClient = httpClient.newBuilder()
+            .callTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+            .build()
+        val req = Request.Builder()
+            .url("http://$targetIp:9197/upnp/control/RenderingControl1")
+            .addHeader("SOAPACTION", "\"urn:schemas-upnp-org:service:RenderingControl:1#$action\"")
+            .post(soap.toRequestBody("text/xml; charset=utf-8".toMediaType()))
+            .build()
+        return callClient.newCall(req).execute().use { resp ->
+            resp.code to (resp.body?.string() ?: "")
+        }
     }
 
     fun wakeOnLan(macStr: String = mac, onResult: (Result<Unit>) -> Unit) {

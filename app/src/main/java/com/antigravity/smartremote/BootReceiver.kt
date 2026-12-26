@@ -12,7 +12,12 @@ class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         when (intent.action) {
             Intent.ACTION_BOOT_COMPLETED,
-            Intent.ACTION_MY_PACKAGE_REPLACED -> EpgReminderHelper.rescheduleAll(context.applicationContext)
+            Intent.ACTION_MY_PACKAGE_REPLACED -> {
+                EpgReminderHelper.rescheduleAll(context.applicationContext)
+                // A reboot ends any call, so a TV ducked for one gets its volume back.
+                val pending = goAsync()
+                CallMuteController.reconcile(context.applicationContext) { pending.finish() }
+            }
         }
     }
 }
