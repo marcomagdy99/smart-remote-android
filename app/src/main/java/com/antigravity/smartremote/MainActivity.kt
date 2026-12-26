@@ -12,6 +12,7 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.net.wifi.WifiManager
 import android.os.Bundle
 import android.speech.RecognizerIntent
 import android.text.Editable
@@ -21,6 +22,10 @@ import android.widget.*
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 
 class MainActivity : AppCompatActivity(), SensorEventListener {
@@ -2597,59 +2602,165 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
     }
 
+    /**
+     * Fast parallel discovery. The saved addresses are probed from the first moment while
+     * SSDP runs beside them; every candidate is verified on the device's real port (plus
+     * Samsung identity for the TV) in parallel, and each device is reported the moment it
+     * is confirmed. Discovery ends as soon as both devices resolve — no fixed wait — and
+     * only a device that never answers costs the full deadline.
+     *
+     * Timeouts are sized for a LAN, where a live device answers in tens of milliseconds:
+     * TV probe 400ms connect / 600ms read, receiver probe 400ms connect. The overall
+     * deadline is 4s, which bounds the "one device is off" case; SSDP is re-sent at
+     * 0/400/1200ms so a single lost or filtered reply no longer fails discovery.
+     */
     private fun autoDiscoverIps() {
         toast("Scanning network...")
+        val savedTvIp = tv.ip
+        val savedSenIp = senator.ip
+        val session = DiscoverySession(savedTvIp, savedSenIp)
         Thread {
-            // SSDP only narrows the field: what a responder says about itself is a hint, never
-            // proof of what the device is, so each candidate is probed on the port this app
-            // would actually talk to before it is accepted.
-            val tvCandidates = LinkedHashSet<String>()
-            val senCandidates = LinkedHashSet<String>()
-            try {
-                val msg = ("M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: ssdp:all\r\n\r\n").toByteArray()
-                java.net.DatagramSocket().use { sock ->
-                    sock.soTimeout = 2000; sock.broadcast = true
-                    sock.send(java.net.DatagramPacket(msg, msg.size, java.net.InetAddress.getByName("239.255.255.250"), 1900))
-                    val buf = ByteArray(2048); val endAt = System.currentTimeMillis() + 2500
-                    while (System.currentTimeMillis() < endAt) {
-                        try {
-                            val pkt = java.net.DatagramPacket(buf, buf.size); sock.receive(pkt)
-                            val txt = String(pkt.data, 0, pkt.length); val host = pkt.address.hostAddress ?: continue
-                            if (txt.contains("Samsung", ignoreCase = true)) tvCandidates.add(host)
-                            else if (txt.contains("49152", true) || txt.contains("UPnP/1.0", true)) senCandidates.add(host)
-                        } catch (_: Exception) { break }
-                    }
-                }
-            } catch (_: Exception) {}
+            val pool = Executors.newFixedThreadPool(8)
+            val probed = ConcurrentHashMap.newKeySet<String>()
+            val finished = AtomicBoolean(false)
+            val reported = ConcurrentHashMap.newKeySet<DeviceKind>()
+            var ssdpSocket: java.net.DatagramSocket? = null
 
-            val foundTv = tvCandidates.firstOrNull { probeTvApi(it) }
-            val foundSen = senCandidates.firstOrNull { probeSenatorPort(it) }
-            val tvStillWorks = probeTvApi(tv.ip)
-            val senStillWorks = probeSenatorPort(senator.ip)
-            runOnUiThread {
-                val notes = mutableListOf<String>()
-                when {
-                    foundTv == null -> notes.add("TV: not found")
-                    foundTv == tv.ip -> notes.add("TV: ${tv.ip}")
-                    tvStillWorks -> notes.add("TV: kept ${tv.ip} (${foundTv} also answers)")
-                    else -> {
-                        tv.ip = foundTv
-                        if (::tvIpInput.isInitialized) tvIpInput.setText(tv.ip)
-                        notes.add("TV: ${tv.ip}")
+            fun probe(kind: DeviceKind, host: String): Boolean = when (kind) {
+                DeviceKind.TV -> probeTvApi(host)
+                DeviceKind.RECEIVER -> probeSenatorPort(host)
+            }
+
+            fun reportResolved(kind: DeviceKind) {
+                if (!reported.add(kind)) return
+                val res = session.resolution(kind)
+                val host = res.resolvedHost ?: return
+                runOnUiThread {
+                    when (kind) {
+                        DeviceKind.TV -> {
+                            if (tv.ip != host) {
+                                tv.ip = host
+                                if (::tvIpInput.isInitialized) tvIpInput.setText(host)
+                            }
+                            tvOnline = true
+                            toast(if (res.keptSaved) "TV: $host" else "TV found: $host")
+                        }
+                        DeviceKind.RECEIVER -> {
+                            if (senator.ip != host) {
+                                senator.ip = host
+                                if (::senIpInput.isInitialized) senIpInput.setText(host)
+                            }
+                            senOnline = true
+                            toast(if (res.keptSaved) "Receiver: $host" else "Receiver found: $host")
+                        }
+                    }
+                    updateStatusDot()
+                }
+                if (session.isComplete) {
+                    // Unblock the SSDP receive loop so the search thread ends now.
+                    try { ssdpSocket?.close() } catch (_: Exception) {}
+                }
+            }
+
+            fun submitSavedProbe(kind: DeviceKind, host: String) {
+                pool.execute {
+                    val alive = probe(kind, host)
+                    val before = session.resolution(kind).isResolved
+                    session.resolution(kind).onSavedProbe(alive)
+                    if (!before && session.resolution(kind).isResolved) reportResolved(kind)
+                }
+            }
+
+            fun submitCandidate(kind: DeviceKind, host: String) {
+                if (session.resolution(kind).isResolved) return
+                if (!probed.add("$kind:$host")) return
+                pool.execute {
+                    if (session.resolution(kind).isResolved) return@execute
+                    if (probe(kind, host)) {
+                        val before = session.resolution(kind).isResolved
+                        session.resolution(kind).onCandidateConfirmed(host)
+                        if (!before && session.resolution(kind).isResolved) reportResolved(kind)
                     }
                 }
-                when {
-                    foundSen == null -> notes.add("Receiver: not found")
-                    foundSen == senator.ip -> notes.add("Receiver: ${senator.ip}")
-                    senStillWorks -> notes.add("Receiver: kept ${senator.ip} (${foundSen} also answers)")
-                    else -> {
-                        senator.ip = foundSen
-                        if (::senIpInput.isInitialized) senIpInput.setText(senator.ip)
-                        notes.add("Receiver: ${senator.ip}")
+            }
+
+            // Saved addresses first, in parallel with everything else: when they still
+            // work (the normal case) both resolve in one probe round-trip.
+            submitSavedProbe(DeviceKind.TV, savedTvIp)
+            submitSavedProbe(DeviceKind.RECEIVER, savedSenIp)
+
+            var multicastLock: WifiManager.MulticastLock? = null
+            try {
+                val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                multicastLock = wifi?.createMulticastLock("smartremote-discovery")?.apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+                val msg = ("M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\n" +
+                    "MAN: \"ssdp:discover\"\r\nMX: 1\r\nST: ssdp:all\r\n\r\n").toByteArray()
+                val target = java.net.InetAddress.getByName("239.255.255.250")
+                java.net.DatagramSocket().use { sock ->
+                    ssdpSocket = sock
+                    sock.soTimeout = 200
+                    sock.broadcast = true
+                    val startedAt = System.currentTimeMillis()
+                    val deadline = startedAt + 4_000
+                    val resendAt = longArrayOf(0, 400, 1_200)
+                    var sends = 0
+                    val buf = ByteArray(2048)
+                    while (!session.isComplete && System.currentTimeMillis() < deadline) {
+                        val elapsed = System.currentTimeMillis() - startedAt
+                        if (sends < resendAt.size && elapsed >= resendAt[sends]) {
+                            try {
+                                sock.send(java.net.DatagramPacket(msg, msg.size, target, 1900))
+                            } catch (_: Exception) {}
+                            sends++
+                        }
+                        try {
+                            val pkt = java.net.DatagramPacket(buf, buf.size)
+                            sock.receive(pkt)
+                            val txt = String(pkt.data, 0, pkt.length)
+                            val host = pkt.address.hostAddress ?: continue
+                            // Classification only narrows probes; the port/identity
+                            // verification in probe() is still what accepts a device.
+                            for (kind in classifySsdpResponse(txt)) {
+                                submitCandidate(kind, host)
+                            }
+                        } catch (_: java.net.SocketTimeoutException) {
+                            // Loop re-checks completion, resends, and the deadline.
+                        } catch (_: Exception) {
+                            break
+                        }
                     }
                 }
-                refreshStatus()
-                toast(notes.joinToString(" • "))
+            } catch (_: Exception) {
+                // SSDP unavailable: saved-address probes above may still have resolved.
+            } finally {
+                ssdpSocket = null
+                try {
+                    if (multicastLock?.isHeld == true) multicastLock.release()
+                } catch (_: Exception) {}
+            }
+
+            // Wait briefly for in-flight probes that started before the deadline, so a
+            // confirmation already on the wire is not thrown away.
+            pool.shutdown()
+            try {
+                pool.awaitTermination(1, TimeUnit.SECONDS)
+            } catch (_: InterruptedException) {}
+            pool.shutdownNow()
+
+            if (finished.compareAndSet(false, true)) {
+                val missing = session.unresolvedKinds()
+                runOnUiThread {
+                    if (missing.isNotEmpty()) {
+                        val names = missing.joinToString(" • ") {
+                            if (it == DeviceKind.TV) "TV: not found" else "Receiver: not found"
+                        }
+                        toast(names)
+                    }
+                    refreshStatus()
+                }
             }
         }.start()
     }
@@ -2658,8 +2769,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private fun probeTvApi(host: String): Boolean {
         return try {
             val conn = java.net.URL("http://$host:8001/api/v2/").openConnection() as java.net.HttpURLConnection
-            conn.connectTimeout = 800
-            conn.readTimeout = 1200
+            conn.connectTimeout = 400
+            conn.readTimeout = 600
             conn.requestMethod = "GET"
             val body = try {
                 conn.inputStream.bufferedReader().use { it.readText() }
@@ -2677,7 +2788,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     /** The receiver listens on TCP 20000, so a completed connect is the only proof it is one. */
     private fun probeSenatorPort(host: String): Boolean {
         return try {
-            java.net.Socket().use { it.connect(java.net.InetSocketAddress(host, 20000), 800); true }
+            java.net.Socket().use { it.connect(java.net.InetSocketAddress(host, 20000), 400); true }
         } catch (_: Exception) {
             false
         }
