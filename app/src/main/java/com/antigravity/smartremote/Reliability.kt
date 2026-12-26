@@ -203,7 +203,7 @@ object Reliability {
     fun isPlausibleBackup(bytes: ByteArray): Boolean {
         if (bytes.size < 256) return false
         if (indexOfGcdh(bytes) == 0) return false
-        val first = bytes.firstOrNull { it > 0x20 } ?: return false
+        val first = bytes.firstOrNull { it.toInt() > 0x20 } ?: return false
         if (first == '['.code.toByte() || first == '{'.code.toByte()) return false
         return true
     }

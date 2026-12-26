@@ -574,9 +574,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     MotionEvent.ACTION_UP -> {
                         if (!moved && abs(event.x - startX) < dp(12) && abs(event.y - startY) < dp(12)) {
                             v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-                            if (padMouseMode) tv.sendMouseClick { res ->
-                                runOnUiThread {
-                                    if (res.isFailure) toastErrorThrottled("TV Error: ${res.exceptionOrNull()?.message}")
+                            if (padMouseMode) {
+                                tv.sendMouseClick { res ->
+                                    runOnUiThread {
+                                        if (res.isFailure) toastErrorThrottled("TV Error: ${res.exceptionOrNull()?.message}")
+                                    }
                                 }
                             } else sendTvKey("KEY_ENTER")
                         }
