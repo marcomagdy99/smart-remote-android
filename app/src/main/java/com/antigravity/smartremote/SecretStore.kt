@@ -92,30 +92,34 @@ class SecretStore(context: Context) {
         null
     }
 
-    private fun encrypt(plain: String): String? = try {
-        val key = secretKey() ?: return null
-        val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(Cipher.ENCRYPT_MODE, key)
-        val iv = cipher.iv
-        val body = cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
-        Base64.encodeToString(iv, Base64.NO_WRAP) + ":" +
-            Base64.encodeToString(body, Base64.NO_WRAP)
-    } catch (_: Exception) {
-        null
+    private fun encrypt(plain: String): String? {
+        return try {
+            val key = secretKey() ?: return null
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.ENCRYPT_MODE, key)
+            val iv = cipher.iv
+            val body = cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
+            Base64.encodeToString(iv, Base64.NO_WRAP) + ":" +
+                Base64.encodeToString(body, Base64.NO_WRAP)
+        } catch (_: Exception) {
+            null
+        }
     }
 
-    private fun decrypt(stored: String): String? = try {
-        val parts = stored.split(":", limit = 2)
-        if (parts.size != 2) return null
-        val key = secretKey() ?: return null
-        val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(
-            Cipher.DECRYPT_MODE, key,
-            GCMParameterSpec(128, Base64.decode(parts[0], Base64.NO_WRAP))
-        )
-        String(cipher.doFinal(Base64.decode(parts[1], Base64.NO_WRAP)), Charsets.UTF_8)
-    } catch (_: Exception) {
-        null
+    private fun decrypt(stored: String): String? {
+        return try {
+            val parts = stored.split(":", limit = 2)
+            if (parts.size != 2) return null
+            val key = secretKey() ?: return null
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(
+                Cipher.DECRYPT_MODE, key,
+                GCMParameterSpec(128, Base64.decode(parts[0], Base64.NO_WRAP))
+            )
+            String(cipher.doFinal(Base64.decode(parts[1], Base64.NO_WRAP)), Charsets.UTF_8)
+        } catch (_: Exception) {
+            null
+        }
     }
 
     companion object {
