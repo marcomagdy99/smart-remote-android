@@ -183,7 +183,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             toast("Casting YouTube to TV...")
             tv.launchYouTubeVideo(vid) { res ->
                 runOnUiThread {
-                    toast(if (res.isSuccess) "Playing on Samsung TV" else "Cast error: ${res.exceptionOrNull()?.message}")
+                    toast(if (res.isSuccess) "Sent to Samsung TV" else "Cast error: ${res.exceptionOrNull()?.message}")
                 }
             }
         } else {
@@ -390,8 +390,16 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
         macrosRow.addView(makeMacroCard("🎬 Movie", "Netflix + Vol 22", purple) {
             toast("Movie mode: Netflix + Vol 22")
-            tv.launchApp("3201907018807") {}
-            tv.setVolume(22) {}
+            tv.launchApp("3201907018807") { res ->
+                runOnUiThread {
+                    if (res.isFailure) toastErrorThrottled("Netflix failed: ${res.exceptionOrNull()?.message}")
+                }
+            }
+            tv.setVolume(22) { res ->
+                runOnUiThread {
+                    if (res.isFailure) toastErrorThrottled("Volume failed: ${res.exceptionOrNull()?.message}")
+                }
+            }
         }.apply { (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(8) })
 
         val sleepCard = makeMacroCard("🌙 Sleep", "Off", Color.parseColor("#64748B")) {
@@ -431,7 +439,14 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) { tvVolLabel.text = "TV Volume: $p" }
                 override fun onStartTrackingTouch(sb: SeekBar?) {}
                 override fun onStopTrackingTouch(sb: SeekBar?) {
-                    tv.setVolume(sb?.progress ?: 15) {}
+                    tv.setVolume(sb?.progress ?: 15) { res ->
+                        runOnUiThread {
+                            if (res.isFailure) {
+                                toastErrorThrottled("Volume failed: ${res.exceptionOrNull()?.message}")
+                                refreshStatus()
+                            }
+                        }
+                    }
                 }
             })
         }
@@ -559,7 +574,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     MotionEvent.ACTION_UP -> {
                         if (!moved && abs(event.x - startX) < dp(12) && abs(event.y - startY) < dp(12)) {
                             v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-                            if (padMouseMode) tv.sendMouseClick() else sendTvKey("KEY_ENTER")
+                            if (padMouseMode) tv.sendMouseClick { res ->
+                                runOnUiThread {
+                                    if (res.isFailure) toastErrorThrottled("TV Error: ${res.exceptionOrNull()?.message}")
+                                }
+                            } else sendTvKey("KEY_ENTER")
                         }
                         v.parent.requestDisallowInterceptTouchEvent(false)
                         true
@@ -990,7 +1009,16 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) { lbl.text = "TV Volume: $p" }
                 override fun onStartTrackingTouch(sb: SeekBar?) {}
-                override fun onStopTrackingTouch(sb: SeekBar?) { tv.setVolume(sb?.progress ?: 15) {} }
+                override fun onStopTrackingTouch(sb: SeekBar?) {
+                    tv.setVolume(sb?.progress ?: 15) { res ->
+                        runOnUiThread {
+                            if (res.isFailure) {
+                                toastErrorThrottled("Volume failed: ${res.exceptionOrNull()?.message}")
+                                refreshStatus()
+                            }
+                        }
+                    }
+                }
             })
         }
         box.addView(lbl); box.addView(seek)
@@ -1144,6 +1172,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                             pushRecent(savedId, savedName)
                             updateNowPlaying()
                             renderChannels()
+                        } else {
+                            toastErrorThrottled("Zap failed: ${res.exceptionOrNull()?.message}")
                         }
                     }
                 }
@@ -1280,6 +1310,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     senator.switchChannel(targetId) { res ->
                         runOnUiThread {
                             if (res.isSuccess) { currentServiceId = targetId; pushRecent(targetId, savedName); updateNowPlaying(); renderChannels() }
+                            else toastErrorThrottled("Zap failed: ${res.exceptionOrNull()?.message}")
                         }
                     }
                 }
@@ -1398,6 +1429,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
             senator.getEpgEvents(targetId) { res ->
                 runOnUiThread {
+                    if (res.isFailure) {
+                        nowTxt.text = "EPG unavailable"
+                        nowTxt.setTextColor(textMuted)
+                        return@runOnUiThread
+                    }
                     val events = res.getOrDefault(emptyList())
                     val liveIdx = events.indexOfFirst { isNowPlaying(it, nowMin) }
                     if (liveIdx >= 0) {
@@ -1654,10 +1690,12 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
             var idx = 0
             var found = 0
+            var failed = 0
             fun stepNext() {
                 if (cancelled) return
                 if (idx >= candidates.size) {
-                    statusText.text = "Done • $found match${if (found == 1) "" else "es"} across ${candidates.size} channels"
+                    statusText.text = "Done • $found match${if (found == 1) "" else "es"} across ${candidates.size} channels" +
+                        if (failed > 0) " • $failed channel(s) did not answer" else ""
                     if (found == 0) {
                         resultsBox.addView(TextView(this).apply {
                             text = "No programs matched \"$q\"."
@@ -1672,6 +1710,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 senator.getEpgEvents(ch.id) { res ->
                     runOnUiThread {
                         if (cancelled) return@runOnUiThread
+                        if (res.isFailure) failed++
                         val evs = res.getOrDefault(emptyList())
                         for (ev in evs) {
                             if (ev.title.contains(q, ignoreCase = true)) {
@@ -1920,10 +1959,18 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             runOnUiThread {
                 res.onSuccess { bytes ->
                     try {
-                        val file = java.io.File(getExternalFilesDir(null), "MSTDatabaseV1.00.sdx")
-                        file.writeBytes(bytes)
+                        // Write beside the target and rename over it only once the new
+                        // backup is fully on disk, so a failed save keeps the old backup.
+                        val dir = getExternalFilesDir(null)
+                        val file = java.io.File(dir, "MSTDatabaseV1.00.sdx")
+                        val tmp = java.io.File(dir, "MSTDatabaseV1.00.sdx.tmp")
+                        tmp.writeBytes(bytes)
+                        if (!tmp.renameTo(file)) {
+                            tmp.delete()
+                            throw java.io.IOException("Could not replace the previous backup")
+                        }
                         AlertDialog.Builder(this).setTitle("Backup Saved")
-                            .setMessage("Saved ${bytes.size / 1024} KB to:\n${file.absolutePath}")
+                            .setMessage("Saved ${bytes.size} bytes to:\n${file.absolutePath}")
                             .setPositiveButton("OK", null).show()
                     } catch (e: Exception) { toast("Save failed: ${e.message}") }
                 }.onFailure { toast("Backup error: ${it.message}") }
@@ -2334,6 +2381,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         ) {
             senator.getFavGroupNames { fgRes ->
                 runOnUiThread {
+                    if (fgRes.isFailure) {
+                        toast("Fav groups error: ${fgRes.exceptionOrNull()?.message}")
+                        return@runOnUiThread
+                    }
                     val groups = fgRes.getOrDefault(emptyList()).ifEmpty {
                         (1..8).map { "Fav $it" }
                     }.toTypedArray()
@@ -2479,6 +2530,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     senator.switchChannel(c.id) { res ->
                         runOnUiThread {
                             if (res.isSuccess) { currentServiceId = c.id; pushRecent(c.id, c.name); updateNowPlaying(); renderChannels() }
+                            else toastErrorThrottled("Zap failed: ${res.exceptionOrNull()?.message}")
                         }
                     }
                 }
@@ -2527,6 +2579,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             runOnUiThread {
                 tvOnline = res.isSuccess
                 res.onSuccess { v -> tvVolLabel.text = "TV Volume: $v"; tvVolSeek.progress = v }
+                res.onFailure { tvVolLabel.text = "TV Volume: --" }
                 updateStatusDot()
             }
         }
@@ -2690,7 +2743,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     }
 
     private fun sendTvKey(k: String) {
-        tv.sendKey(k) { res -> runOnUiThread { if (res.isFailure) toast("TV Error: ${res.exceptionOrNull()?.message}") } }
+        tv.sendKey(k) { res ->
+            runOnUiThread {
+                if (res.isFailure) toastErrorThrottled("TV Error: ${res.exceptionOrNull()?.message}")
+            }
+        }
     }
 
     private fun applyAmbientGlow(color: Int) {
@@ -2749,7 +2806,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     }
 
     private fun sendSenKey(k: String) {
-        senator.sendKey(k) { res -> runOnUiThread { if (res.isFailure) toast("Receiver Error: ${res.exceptionOrNull()?.message}") } }
+        senator.sendKey(k) { res ->
+            runOnUiThread {
+                if (res.isFailure) toastErrorThrottled("Receiver Error: ${res.exceptionOrNull()?.message}")
+            }
+        }
     }
 
     private fun tapFx(v: View) {
@@ -2879,5 +2940,20 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     private fun toast(msg: String) {
         Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+    }
+
+    private var lastErrorToastMsg: String? = null
+    private var lastErrorToastAt = 0L
+
+    /**
+     * One toast per failure episode: rapid presses that all fail (or a queued batch failing
+     * together) show the message once instead of stacking identical toasts for seconds.
+     */
+    private fun toastErrorThrottled(msg: String) {
+        val now = System.currentTimeMillis()
+        if (msg == lastErrorToastMsg && now - lastErrorToastAt < 4_000L) return
+        lastErrorToastMsg = msg
+        lastErrorToastAt = now
+        toast(msg)
     }
 }

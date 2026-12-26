@@ -7,7 +7,6 @@ import java.io.ByteArrayOutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.concurrent.Executors
-import java.util.zip.Inflater
 
 data class ChannelItem(
     val index: Int,
@@ -99,13 +98,18 @@ class SenatorClient(context: Context) {
         }
         closeSocket()
         val s = Socket()
-        s.keepAlive = true
-        s.tcpNoDelay = true
-        s.connect(InetSocketAddress(targetIp, 20000), 3000)
-        val out = s.getOutputStream()
-        out.write(formatPacket("<?xml version='1.0' encoding='UTF-8' standalone='yes' ?><Command request=\"998\" />"))
-        out.flush()
-        Thread.sleep(280)
+        try {
+            s.keepAlive = true
+            s.tcpNoDelay = true
+            s.connect(InetSocketAddress(targetIp, 20000), 3000)
+            val out = s.getOutputStream()
+            out.write(formatPacket("<?xml version='1.0' encoding='UTF-8' standalone='yes' ?><Command request=\"998\" />"))
+            out.flush()
+            Thread.sleep(280)
+        } catch (e: Exception) {
+            try { s.close() } catch (_: Exception) {}
+            throw e
+        }
         sharedSocket = s
         connectedIp = targetIp
         return s
@@ -124,6 +128,9 @@ class SenatorClient(context: Context) {
                 val n = inp.read(buf)
                 if (n > 0) {
                     baos.write(buf, 0, n)
+                    if (baos.size() > Reliability.MAX_BINARY_BYTES + SenatorProtocol.FRAME_HEADER_SIZE) {
+                        throw java.io.IOException("Receiver reply too large")
+                    }
                     lastRead = System.currentTimeMillis()
                     if (expectedTotal < 0 && baos.size() >= SenatorProtocol.FRAME_HEADER_SIZE) {
                         val total = SenatorProtocol.expectedTotal(baos.toByteArray())
@@ -155,7 +162,13 @@ class SenatorClient(context: Context) {
                 })
             }
             root.put("channels", chArr)
-            cacheFile.writeText(root.toString())
+            // Write-then-rename so an interrupted save cannot truncate the good cache.
+            val tmp = java.io.File(cacheFile.parentFile, cacheFile.name + ".tmp")
+            tmp.writeText(root.toString())
+            if (!tmp.renameTo(cacheFile)) {
+                cacheFile.writeText(root.toString())
+                tmp.delete()
+            }
         } catch (_: Exception) {}
     }
 
@@ -195,35 +208,34 @@ class SenatorClient(context: Context) {
     private fun sendJsonReqSync(payload: String, idleWaitMs: Long = 220, maxWaitMs: Long = 1200): JSONArray? =
         synchronized(ioLock) { sendJsonReqSyncLocked(payload, idleWaitMs, maxWaitMs) }
 
+    /** Drains leftover bytes (e.g. the login reply), bounded so a flooding peer cannot
+     *  hold ioLock forever. */
+    private fun drainLeftover(s: Socket) {
+        try {
+            val inp = s.getInputStream()
+            val drain = ByteArray(1024)
+            var drained = 0
+            while (inp.available() > 0 && drained < 256 * 1024) {
+                val n = inp.read(drain)
+                if (n <= 0) break
+                drained += n
+            }
+        } catch (_: Exception) {}
+    }
+
     private fun sendJsonReqSyncLocked(payload: String, idleWaitMs: Long, maxWaitMs: Long): JSONArray? {
         val s = ensureConnected()
-        val inp = s.getInputStream()
-        // Drain any leftover bytes (e.g. login response)
-        try {
-            val drain = ByteArray(1024)
-            while (inp.available() > 0) inp.read(drain)
-        } catch (_: Exception) {}
+        drainLeftover(s)
 
         val out = s.getOutputStream()
         out.write(formatPacket(payload))
         out.flush()
 
         val raw = readFramedPacketSync(s, idleWaitMs, maxWaitMs)
-        val idx = raw.indices.firstOrNull { i ->
-            i + 1 < raw.size && raw[i] == 0x78.toByte() && raw[i + 1] == 0x9c.toByte()
-        } ?: return null
-
-        val inflater = Inflater()
-        inflater.setInput(raw, idx, raw.size - idx)
-        val outStream = ByteArrayOutputStream()
-        val outBuf = ByteArray(8192)
-        while (!inflater.finished()) {
-            val count = inflater.inflate(outBuf)
-            if (count == 0) break
-            outStream.write(outBuf, 0, count)
-        }
-        inflater.end()
-        return JSONArray(outStream.toString("UTF-8"))
+        // Only a complete zlib stream counts as a reply; a truncated one is no answer,
+        // not a partial success.
+        val inflated = Reliability.inflateComplete(raw) ?: return null
+        return JSONArray(String(inflated, Charsets.UTF_8))
     }
 
     /**
@@ -345,8 +357,16 @@ class SenatorClient(context: Context) {
     fun toggleLockChannel(serviceId: String, pin: String = "0000", onResult: (Result<Unit>) -> Unit) {
         executor.execute {
             try {
-                val pRes = sendJsonReqSync("{\"data\":\"$pin\",\"request\":\"1056\"}", 300, 1200)
-                val ok = pRes?.optJSONObject(0)?.optString("Data") == "1"
+                val pinReq = JSONObject().apply {
+                    put("data", pin); put("request", "1056")
+                }.toString()
+                val pRes = sendJsonReqSync(pinReq, 300, 1200)
+                if (pRes == null) {
+                    closeSocket()
+                    onResult(Result.failure(Exception("Receiver did not answer the PIN check")))
+                    return@execute
+                }
+                val ok = pRes.optJSONObject(0)?.optString("Data") == "1"
                 if (!ok) { onResult(Result.failure(Exception("Wrong PIN"))); return@execute }
                 val j = JSONObject().apply {
                     put("request", "1003"); put("TotalNum", "1")
@@ -395,14 +415,17 @@ class SenatorClient(context: Context) {
         executor.execute {
             try {
                 val arr = sendJsonReqSync("{\"request\":\"14\"}")
-                val obj = arr?.getJSONObject(0)
-                if (obj != null) {
-                    val ver = obj.optString("SoftwareVersion", "?")
-                    val ch = obj.optInt("ChannelNum", 0)
-                    if (ch > 0) cachedTotal = ch
-                    onResult(Result.success("v$ver • $ch channels"))
+                val obj = arr?.optJSONObject(0)
+                val ver = obj?.optString("SoftwareVersion", "") ?: ""
+                val ch = obj?.optInt("ChannelNum", 0) ?: 0
+                if (obj == null || (ver.isEmpty() && ch <= 0)) {
+                    // No reply (or an empty one) is a failure, not "Connected": the status
+                    // dot is driven by this result.
+                    closeSocket()
+                    onResult(Result.failure(Exception("Receiver did not answer")))
                 } else {
-                    onResult(Result.success("Connected"))
+                    if (ch > 0) cachedTotal = ch
+                    onResult(Result.success("v${ver.ifEmpty { "?" }} • $ch channels"))
                 }
             } catch (e: Exception) {
                 closeSocket()
@@ -438,17 +461,23 @@ class SenatorClient(context: Context) {
                     total = infoArr?.optJSONObject(0)?.optInt("ChannelNum", 0) ?: total
                     cachedTotal = total
                 }
-                if (total <= 0) {
+                if (total <= 0 || total > 20_000) {
                     // A request 14 that never answered used to fall through here and report an
-                    // empty list as a successful load.
+                    // empty list as a successful load. An implausible count is rejected too,
+                    // so a corrupt reply cannot queue thousands of chunk requests.
                     onResult(Result.failure(Exception("Receiver did not report a channel count")))
                     return@execute
                 }
 
                 // 2. Satellites
                 val satArr = sendJsonReqSync("{\"request\":\"22\"}", 220, 1200)
+                if (satArr == null) {
+                    closeSocket()
+                    onResult(Result.failure(Exception("Receiver did not answer the satellite list")))
+                    return@execute
+                }
                 val satMap = mutableMapOf<Int, String>()
-                if (satArr != null) {
+                run {
                     for (i in 0 until satArr.length()) {
                         val o = satArr.getJSONObject(i)
                         satMap[o.optInt("SatIndex")] = o.optString("SatName")
@@ -472,6 +501,15 @@ class SenatorClient(context: Context) {
                             "Channel list incomplete: receiver did not answer rows $from-$to")))
                         return@execute
                     }
+                    val expectedRows = to - from + 1
+                    if (chunk.length() != expectedRows) {
+                        // A short chunk is an incomplete list; caching it would overwrite
+                        // the good cache with a partial truth.
+                        closeSocket()
+                        onResult(Result.failure(Exception(
+                            "Channel list incomplete: rows $from-$to returned ${chunk.length()} of $expectedRows")))
+                        return@execute
+                    }
                     for (i in 0 until chunk.length()) {
                         val ch = chunk.getJSONObject(i)
                         val sid = ch.optString("ServiceID", "0000")
@@ -493,7 +531,13 @@ class SenatorClient(context: Context) {
                     }
                     from += step
                 }
-                // Every chunk answered, so this is the whole list and safe to cache.
+                if (list.size != total) {
+                    closeSocket()
+                    onResult(Result.failure(Exception(
+                        "Channel list incomplete: ${list.size} of $total channels")))
+                    return@execute
+                }
+                // Every chunk answered in full, so this is the whole list and safe to cache.
                 cachedChannels = list
                 if (list.isNotEmpty()) saveCache(list, satMap)
 
@@ -509,41 +553,34 @@ class SenatorClient(context: Context) {
         }
     }
 
-    private fun sendBinaryReqSync(payload: String, idleWaitMs: Long = 600, maxWaitMs: Long = 3500): ByteArray =
+    /**
+     * Sends [payload] and returns the validated binary payload, or null when the receiver
+     * sent nothing usable: an empty reply, an incomplete GCDH frame, or a truncated zlib
+     * stream are failures, never a file.
+     */
+    private fun sendBinaryReqSync(payload: String, idleWaitMs: Long = 600, maxWaitMs: Long = 3500): ByteArray? =
         synchronized(ioLock) { sendBinaryReqSyncLocked(payload, idleWaitMs, maxWaitMs) }
 
-    private fun sendBinaryReqSyncLocked(payload: String, idleWaitMs: Long, maxWaitMs: Long): ByteArray {
+    private fun sendBinaryReqSyncLocked(payload: String, idleWaitMs: Long, maxWaitMs: Long): ByteArray? {
         val s = ensureConnected()
-        val inp = s.getInputStream()
-        try {
-            val drain = ByteArray(1024)
-            while (inp.available() > 0) inp.read(drain)
-        } catch (_: Exception) {}
+        drainLeftover(s)
         val out = s.getOutputStream()
         out.write(formatPacket(payload))
         out.flush()
         val raw = readFramedPacketSync(s, idleWaitMs, maxWaitMs)
-        val idx = raw.indices.firstOrNull { i ->
-            i + 1 < raw.size && raw[i] == 0x78.toByte() && raw[i + 1] == 0x9c.toByte()
-        } ?: return raw
-        val inflater = Inflater()
-        inflater.setInput(raw, idx, raw.size - idx)
-        val outStream = ByteArrayOutputStream()
-        val outBuf = ByteArray(8192)
-        while (!inflater.finished()) {
-            val count = inflater.inflate(outBuf)
-            if (count == 0) break
-            outStream.write(outBuf, 0, count)
-        }
-        inflater.end()
-        return outStream.toByteArray()
+        return Reliability.extractBinaryPayload(raw)
     }
 
     fun getScreenshot(onResult: (Result<ByteArray>) -> Unit) {
         executor.execute {
             try {
                 val bmp = sendBinaryReqSync("{\"request\":\"10\"}", 600, 3000)
-                onResult(Result.success(bmp))
+                if (bmp != null && Reliability.isPlausibleImage(bmp)) {
+                    onResult(Result.success(bmp))
+                } else {
+                    closeSocket()
+                    onResult(Result.failure(Exception("Receiver did not return a valid screenshot")))
+                }
             } catch (e: Exception) {
                 closeSocket()
                 onResult(Result.failure(e))
@@ -555,7 +592,12 @@ class SenatorClient(context: Context) {
         executor.execute {
             try {
                 val sdx = sendBinaryReqSync("{\"request\":\"7\"}", 800, 5000)
-                onResult(Result.success(sdx))
+                if (sdx != null && Reliability.isPlausibleBackup(sdx)) {
+                    onResult(Result.success(sdx))
+                } else {
+                    closeSocket()
+                    onResult(Result.failure(Exception("Receiver did not return a valid channel backup")))
+                }
             } catch (e: Exception) {
                 closeSocket()
                 onResult(Result.failure(e))
@@ -567,8 +609,13 @@ class SenatorClient(context: Context) {
         executor.execute {
             try {
                 val arr = sendJsonReqSync("{\"request\":\"12\"}", 300, 1200)
+                if (arr == null) {
+                    closeSocket()
+                    onResult(Result.failure(Exception("Receiver did not answer the favourite groups")))
+                    return@execute
+                }
                 val out = mutableListOf<String>()
-                if (arr != null) {
+                run {
                     for (i in 0 until arr.length()) {
                         val o = arr.optJSONObject(i) ?: continue
                         val name = o.optString("FavorName", o.optString("Name", "Fav ${i + 1}")).trim()
@@ -588,7 +635,12 @@ class SenatorClient(context: Context) {
             try {
                 val arr = sendJsonReqSync("{\"request\":\"20\"}", 300, 1200)
                 val o = arr?.optJSONObject(0)
-                if (o == null) { onResult(Result.failure(Exception("No lock settings"))); return@execute }
+                val known = listOf("PasswordLock", "InstallationLock", "EditChannelLock", "SettingsLock", "AgeRating", "PowerMode")
+                if (o == null || known.none { o.has(it) }) {
+                    closeSocket()
+                    onResult(Result.failure(Exception("No lock settings")))
+                    return@execute
+                }
                 val txt = buildString {
                     appendLine("Password Lock: ${if (o.optInt("PasswordLock") == 1) "ON" else "OFF"}")
                     appendLine("Installation Lock: ${if (o.optInt("InstallationLock") == 1) "ON" else "OFF"}")
@@ -620,6 +672,7 @@ class SenatorClient(context: Context) {
                 if (url.isNotEmpty() && obj?.optString("success") == "1") {
                     onResult(Result.success(url))
                 } else {
+                    if (arr == null) closeSocket()
                     onResult(Result.failure(Exception("No stream URL returned")))
                 }
             } catch (e: Exception) {
@@ -634,7 +687,11 @@ class SenatorClient(context: Context) {
             try {
                 val arr = sendJsonReqSync("{\"request\":\"30\"}", 300, 1200)
                 val o = arr?.optJSONObject(0)
-                if (o == null) { onResult(Result.failure(Exception("No signal info"))); return@execute }
+                if (o == null || o.length() == 0) {
+                    closeSocket()
+                    onResult(Result.failure(Exception("No signal info")))
+                    return@execute
+                }
                 val txt = buildString {
                     val keys = o.keys()
                     while (keys.hasNext()) {
@@ -642,7 +699,7 @@ class SenatorClient(context: Context) {
                         appendLine("$k: ${o.opt(k)}")
                     }
                 }.trim()
-                onResult(Result.success(txt.ifEmpty { "No data" }))
+                onResult(Result.success(txt))
             } catch (e: Exception) {
                 closeSocket()
                 onResult(Result.failure(e))
@@ -654,8 +711,13 @@ class SenatorClient(context: Context) {
         executor.execute {
             try {
                 val arr = sendJsonReqSync("{\"request\":\"24\"}", 300, 2000)
+                if (arr == null) {
+                    closeSocket()
+                    onResult(Result.failure(Exception("Receiver did not answer the transponders")))
+                    return@execute
+                }
                 val out = mutableListOf<String>()
-                if (arr != null) {
+                run {
                     for (i in 0 until arr.length()) {
                         val o = arr.getJSONObject(i)
                         val pol = if (o.optInt("POL", 0) == 0) "H" else "V"
@@ -681,7 +743,13 @@ class SenatorClient(context: Context) {
             try {
                 val req = "{\"request\":\"5\",\"ProgramId\":\"$serviceId\"}"
                 val arr = sendJsonReqSync(req, 350, 2000)
-                val obj = arr?.optJSONObject(0)
+                if (arr == null) {
+                    // No answer is a failure; an answered empty list is "no EPG".
+                    closeSocket()
+                    onResult(Result.failure(Exception("Receiver did not answer the EPG request")))
+                    return@execute
+                }
+                val obj = arr.optJSONObject(0)
                 val daily = obj?.optJSONArray("daily_epg_list")
                 val events = mutableListOf<EpgEvent>()
                 if (daily != null) {

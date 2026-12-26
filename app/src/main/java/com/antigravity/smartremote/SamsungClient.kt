@@ -8,10 +8,17 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLContext
 import javax.net.ssl.TrustManager
 import javax.net.ssl.X509TrustManager
+
+/**
+ * An action to run once the channel is connected. It must report its real outcome through
+ * the supplied completion: success only when the socket accepted the message for sending.
+ */
+private typealias WsAction = (WebSocket, (Result<Unit>) -> Unit) -> Unit
 
 class SamsungClient(private val context: Context) {
     private val prefs = context.getSharedPreferences("remote_prefs", Context.MODE_PRIVATE)
@@ -21,8 +28,14 @@ class SamsungClient(private val context: Context) {
         set(value) {
             val changed = value != ip
             prefs.edit().putString("tv_ip", value).apply()
-            closeWs()
-            if (changed) fetchMacIfMissing(force = true)
+            // Pending keys were aimed at the old TV; fail them instead of replaying them
+            // on the new one, and forget the old MAC so Wake-on-LAN cannot target it.
+            closeWs(Exception("TV address changed"))
+            if (changed) {
+                mac = ""
+                prefs.edit().remove("tv_mac").apply()
+                fetchMacIfMissing(force = true)
+            }
         }
 
     var mac: String
@@ -31,14 +44,16 @@ class SamsungClient(private val context: Context) {
 
     fun fetchMacIfMissing(force: Boolean = false) {
         if (!force && prefs.contains("tv_mac")) return
+        val targetIp = ip
         Thread {
             try {
-                val req = Request.Builder().url("http://$ip:8001/api/v2/").get().build()
-                client.newCall(req).execute().use { resp ->
+                val req = Request.Builder().url("http://$targetIp:8001/api/v2/").get().build()
+                httpClient.newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) return@Thread
                     val dev = JSONObject(resp.body?.string() ?: "").optJSONObject("device") ?: return@Thread
                     val m = dev.optString("wifiMac", "").trim()
-                    if (m.matches(Regex("^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$"))) mac = m
+                    // A slow fetch for a previous address must not overwrite the current one.
+                    if (ip == targetIp && m.matches(Regex("^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$"))) mac = m
                 }
             } catch (_: Exception) {}
         }.start()
@@ -64,124 +79,264 @@ class SamsungClient(private val context: Context) {
             .build()
     }
 
+    // Plain HTTP calls get real read/call timeouts. The WebSocket client above keeps
+    // readTimeout 0 because it holds a long-lived socket; sharing it with HTTP meant a TV
+    // that accepted a connection and never answered hung the callback forever.
+    private val httpClient: OkHttpClient by lazy {
+        client.newBuilder()
+            .readTimeout(5, TimeUnit.SECONDS)
+            .callTimeout(8, TimeUnit.SECONDS)
+            .build()
+    }
+
+    private val dialClient: OkHttpClient by lazy {
+        client.newBuilder()
+            .readTimeout(3, TimeUnit.SECONDS)
+            .callTimeout(4, TimeUnit.SECONDS)
+            .build()
+    }
+
     private val wsLock = Any()
     private var sharedWs: WebSocket? = null
     private var wsConnected = false
     private var wsIp: String? = null
-    private val pendingActions = mutableListOf<Pair<(WebSocket) -> Unit, (Result<Unit>) -> Unit>>()
+    private var wsGeneration = 0L
+    private val pending = PendingRequests<WsAction>(maxSize = 32)
+    private val scheduler = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "samsung-ws-timeouts").apply { isDaemon = true }
+    }
 
-    private fun closeWs() {
+    companion object {
+        /** A key pressed longer ago than this must fail, not fire late on the TV. */
+        const val PENDING_TIMEOUT_MS = 8_000L
+        /** A connection attempt that never reaches ms.channel.connect is abandoned. */
+        const val CONNECT_TIMEOUT_MS = 20_000L
+    }
+
+    private fun complete(entry: PendingRequests.Entry<WsAction>, result: Result<Unit>) {
+        if (!entry.tryComplete()) return
+        try {
+            entry.onResult(result)
+        } catch (_: Exception) {
+            // A throwing callback must not stop the remaining entries from completing.
+        }
+    }
+
+    private fun failEntries(entries: List<PendingRequests.Entry<WsAction>>, cause: Throwable) {
+        for (entry in entries) complete(entry, Result.failure(cause))
+    }
+
+    /** Closes the current socket (if any) and fails every pending request. */
+    private fun closeWs(cause: Throwable) {
+        val toFail: List<PendingRequests.Entry<WsAction>>
         synchronized(wsLock) {
             try { sharedWs?.close(1000, "reset") } catch (_: Exception) {}
             sharedWs = null
             wsConnected = false
             wsIp = null
+            wsGeneration++
+            toFail = pending.failAll()
         }
+        failEntries(toFail, cause)
+    }
+
+    /**
+     * Invalidates [webSocket] if it is still the current one, failing its generation's
+     * pending requests with [cause]. Events from an already-replaced socket are ignored,
+     * so a late failure cannot kill a healthy newer connection.
+     */
+    private fun invalidateWs(webSocket: WebSocket, cause: Throwable) {
+        val toFail: List<PendingRequests.Entry<WsAction>>
+        synchronized(wsLock) {
+            if (sharedWs !== webSocket) return
+            try { webSocket.close(1000, "reset") } catch (_: Exception) {}
+            sharedWs = null
+            wsConnected = false
+            wsIp = null
+            toFail = pending.failGeneration(wsGeneration)
+            wsGeneration++
+        }
+        failEntries(toFail, cause)
     }
 
     private fun withWebSocket(
-        onConnected: (WebSocket) -> Unit,
+        action: WsAction,
         onResult: (Result<Unit>) -> Unit,
         isRetry: Boolean = false
     ) {
         val targetIp = ip
+        var immediate: Pair<WebSocket, PendingRequests.Entry<WsAction>>? = null
         synchronized(wsLock) {
             val cur = sharedWs
             if (cur != null && wsConnected && wsIp == targetIp) {
-                val ok = try {
-                    onConnected(cur)
-                    true
-                } catch (_: Exception) {
-                    false
-                }
-                if (ok) {
-                    onResult(Result.success(Unit))
-                    return
+                immediate = cur to PendingRequests.Entry(wsGeneration, Long.MAX_VALUE, action, onResult)
+            } else if (cur != null && wsIp == targetIp) {
+                // A connection attempt for this address is already running: queue behind it.
+                val entry = PendingRequests.Entry(
+                    wsGeneration,
+                    System.currentTimeMillis() + PENDING_TIMEOUT_MS,
+                    action,
+                    onResult
+                )
+                if (pending.add(entry)) {
+                    schedulePendingTimeout(entry)
                 } else {
-                    closeWs()
-                    if (!isRetry) {
-                        withWebSocket(onConnected, onResult, isRetry = true)
-                        return
+                    scheduler.execute {
+                        complete(entry, Result.failure(Exception("Too many TV commands waiting")))
                     }
                 }
+            } else {
+                // No usable socket: retire the old one, fail requests queued for it, and
+                // start a new generation so late events from it cannot touch new requests.
+                val stale = pending.failAll()
+                try { cur?.close(1000, "reset") } catch (_: Exception) {}
+                sharedWs = null
+                wsConnected = false
+                wsGeneration++
+                wsIp = targetIp
+                if (stale.isNotEmpty()) {
+                    scheduler.execute { failEntries(stale, Exception("TV connection replaced")) }
+                }
+                val entry = PendingRequests.Entry(
+                    wsGeneration,
+                    System.currentTimeMillis() + PENDING_TIMEOUT_MS,
+                    action,
+                    onResult
+                )
+                pending.add(entry)
+                schedulePendingTimeout(entry)
+                startConnectionLocked(targetIp, wsGeneration)
             }
+        }
+        val (ws, entry) = immediate ?: return
+        runAction(ws, entry, isRetry)
+    }
 
-            pendingActions.add(onConnected to onResult)
-            if (cur != null && wsIp == targetIp) return // Already connecting
-            closeWs()
-            wsIp = targetIp
-
+    /**
+     * Builds the request and opens the socket. Caller holds [wsLock]. A malformed saved IP
+     * fails the queued entries instead of throwing into the caller's thread.
+     */
+    private fun startConnectionLocked(targetIp: String, generation: Long) {
+        val req = try {
             val nameB64 = Base64.encodeToString("Antigravity".toByteArray(), Base64.NO_WRAP)
             val tok = token
             val tokParam = if (tok.isNotEmpty()) "&token=$tok" else ""
             val url = "wss://$targetIp:8002/api/v2/channels/samsung.remote.control?name=$nameB64$tokParam"
-            val req = Request.Builder().url(url).build()
+            Request.Builder().url(url).build()
+        } catch (e: Exception) {
+            val toFail = pending.failGeneration(generation)
+            sharedWs = null
+            wsConnected = false
+            wsIp = null
+            scheduler.execute { failEntries(toFail, e) }
+            return
+        }
 
-            sharedWs = client.newWebSocket(req, object : WebSocketListener() {
-                override fun onMessage(webSocket: WebSocket, text: String) {
-                    try {
-                        val json = JSONObject(text)
-                        val ev = json.optString("event")
-                        if (ev == "ms.channel.connect") {
-                            val newTok = json.optJSONObject("data")?.optString("token", "") ?: ""
-                            if (newTok.isNotEmpty()) token = newTok
-                            val toRun: List<Pair<(WebSocket) -> Unit, (Result<Unit>) -> Unit>>
-                            synchronized(wsLock) {
-                                wsConnected = true
-                                toRun = pendingActions.toList()
-                                pendingActions.clear()
-                            }
-                            for ((act, cb) in toRun) {
-                                try {
-                                    act(webSocket)
-                                    cb(Result.success(Unit))
-                                } catch (e: Exception) {
-                                    cb(Result.failure(e))
-                                }
-                            }
-                        } else if (ev == "ms.channel.unauthorized") {
-                            failAll(Exception("TV denied connection"))
+        val ws = client.newWebSocket(req, object : WebSocketListener() {
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                val json = try {
+                    JSONObject(text)
+                } catch (_: Exception) {
+                    return // One malformed frame must not kill a healthy connection.
+                }
+                when (json.optString("event")) {
+                    "ms.channel.connect" -> {
+                        val newTok = json.optJSONObject("data")?.optString("token", "") ?: ""
+                        if (newTok.isNotEmpty()) token = newTok
+                        val toRun: List<PendingRequests.Entry<WsAction>>
+                        synchronized(wsLock) {
+                            if (sharedWs !== webSocket) return
+                            wsConnected = true
+                            toRun = pending.drainGeneration(generation)
                         }
-                    } catch (e: Exception) {
-                        failAll(e)
+                        for (entry in toRun) runAction(webSocket, entry, isRetry = false)
                     }
+                    "ms.channel.unauthorized" ->
+                        invalidateWs(webSocket, Exception("TV denied connection"))
                 }
+            }
 
-                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                    synchronized(wsLock) {
-                        if (sharedWs === webSocket) {
-                            sharedWs = null
-                            wsConnected = false
-                        }
-                    }
-                }
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                invalidateWs(webSocket, Exception("TV closed the connection"))
+            }
 
-                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                    synchronized(wsLock) {
-                        if (sharedWs === webSocket) {
-                            sharedWs = null
-                            wsConnected = false
-                        }
-                    }
-                    failAll(t)
-                }
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                invalidateWs(webSocket, Exception("TV closed the connection"))
+            }
 
-                private fun failAll(t: Throwable) {
-                    val toFail: List<Pair<(WebSocket) -> Unit, (Result<Unit>) -> Unit>>
-                    synchronized(wsLock) {
-                        sharedWs = null
-                        wsConnected = false
-                        toFail = pendingActions.toList()
-                        pendingActions.clear()
-                    }
-                    for ((_, cb) in toFail) cb(Result.failure(t))
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                invalidateWs(webSocket, t)
+            }
+        })
+        sharedWs = ws
+
+        // Pairing can legitimately wait for a person to accept on the TV screen, so the
+        // connection attempt gets a generous cap; individual keys expire sooner (above)
+        // without killing the attempt, and a later press succeeds once pairing completes.
+        scheduler.schedule({
+            var toFail: List<PendingRequests.Entry<WsAction>> = emptyList()
+            synchronized(wsLock) {
+                if (sharedWs === ws && !wsConnected) {
+                    try { ws.close(1000, "connect timeout") } catch (_: Exception) {}
+                    sharedWs = null
+                    wsIp = null
+                    toFail = pending.failGeneration(generation)
+                    wsGeneration++
                 }
-            })
+            }
+            failEntries(toFail, Exception("TV did not confirm the connection"))
+        }, CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+    }
+
+    private fun schedulePendingTimeout(entry: PendingRequests.Entry<WsAction>) {
+        val delay = (entry.deadlineMs - System.currentTimeMillis()).coerceAtLeast(0)
+        scheduler.schedule({
+            val expired = pending.expire(System.currentTimeMillis())
+            failEntries(expired, Exception("TV did not answer in time"))
+        }, delay, TimeUnit.MILLISECONDS)
+    }
+
+    private fun runAction(
+        ws: WebSocket,
+        entry: PendingRequests.Entry<WsAction>,
+        isRetry: Boolean
+    ) {
+        val returned = java.util.concurrent.atomic.AtomicBoolean(false)
+        var syncSendFailed = false
+        try {
+            entry.payload(ws) { result ->
+                when {
+                    result.isSuccess -> complete(entry, result)
+                    // A failure reported after the action returned (sendText's closing
+                    // message) is final: retrying would duplicate what already went out.
+                    returned.get() -> complete(entry, result)
+                    else -> syncSendFailed = true
+                }
+            }
+        } catch (_: Exception) {
+            syncSendFailed = true
+        }
+        returned.set(true)
+        if (syncSendFailed) {
+            if (isRetry) {
+                complete(entry, Result.failure(Exception("TV connection lost")))
+            } else {
+                // The socket looked connected but refused the message: it is dead. Replace
+                // it and retry this one action once on a fresh connection.
+                invalidateWs(ws, Exception("TV connection lost"))
+                withWebSocket(entry.payload, { result -> complete(entry, result) }, isRetry = true)
+            }
         }
     }
 
+    /** Sends [payload]; success means the socket accepted it, failure means it refused. */
+    private fun sendOrFail(ws: WebSocket, payload: String, done: (Result<Unit>) -> Unit) {
+        if (ws.send(payload)) done(Result.success(Unit))
+        else done(Result.failure(Exception("TV connection lost")))
+    }
+
     fun sendKey(key: String, onResult: (Result<Unit>) -> Unit) {
-        withWebSocket({ ws ->
+        withWebSocket({ ws, done ->
             val payload = JSONObject().apply {
                 put("method", "ms.remote.control")
                 put("params", JSONObject().apply {
@@ -191,30 +346,38 @@ class SamsungClient(private val context: Context) {
                     put("TypeOfRemote", "SendRemoteKey")
                 })
             }
-            ws.send(payload.toString())
+            sendOrFail(ws, payload.toString(), done)
         }, onResult)
     }
 
     fun sendMouseMove(dx: Int, dy: Int) {
-        withWebSocket({ ws ->
-            val payload = JSONObject().apply {
-                put("method", "ms.remote.control")
-                put("params", JSONObject().apply {
-                    put("Cmd", "Move")
-                    put("Position", JSONObject().apply {
-                        put("x", dx)
-                        put("y", dy)
-                        put("Time", System.currentTimeMillis().toString())
-                    })
-                    put("TypeOfRemote", "ProcessMouseDevice")
+        // Pointer movement is worthless a moment later, so it is never queued behind a
+        // connection attempt: send on the live socket or drop it silently. The next move
+        // event (25 ms later) carries the fresh position.
+        val ws: WebSocket?
+        synchronized(wsLock) {
+            ws = if (wsConnected) sharedWs else null
+        }
+        if (ws == null) return
+        val payload = JSONObject().apply {
+            put("method", "ms.remote.control")
+            put("params", JSONObject().apply {
+                put("Cmd", "Move")
+                put("Position", JSONObject().apply {
+                    put("x", dx)
+                    put("y", dy)
+                    put("Time", System.currentTimeMillis().toString())
                 })
-            }
-            ws.send(payload.toString())
-        }, {})
+                put("TypeOfRemote", "ProcessMouseDevice")
+            })
+        }
+        if (!ws.send(payload.toString())) {
+            invalidateWs(ws, Exception("TV connection lost"))
+        }
     }
 
-    fun sendMouseClick() {
-        withWebSocket({ ws ->
+    fun sendMouseClick(onResult: (Result<Unit>) -> Unit = {}) {
+        withWebSocket({ ws, done ->
             val payload = JSONObject().apply {
                 put("method", "ms.remote.control")
                 put("params", JSONObject().apply {
@@ -222,86 +385,96 @@ class SamsungClient(private val context: Context) {
                     put("TypeOfRemote", "ProcessMouseDevice")
                 })
             }
-            ws.send(payload.toString())
-        }, {})
+            sendOrFail(ws, payload.toString(), done)
+        }, onResult)
     }
 
     fun sendText(text: String, onResult: (Result<Unit>) -> Unit) {
         val b64 = Base64.encodeToString(text.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
-        withWebSocket({ ws ->
-            ws.send(JSONObject().apply {
+        withWebSocket({ ws, done ->
+            val first = JSONObject().apply {
                 put("method", "ms.remote.control")
                 put("params", JSONObject().apply {
                     put("Cmd", b64)
                     put("DataOfCmd", "base64")
                     put("TypeOfRemote", "SendInputString")
                 })
-            }.toString())
-            Thread {
-                Thread.sleep(200)
-                ws.send(JSONObject().apply {
+            }.toString()
+            if (!ws.send(first)) {
+                done(Result.failure(Exception("TV connection lost")))
+                return@withWebSocket
+            }
+            // Success is reported only after the closing message is also accepted.
+            scheduler.schedule({
+                val end = JSONObject().apply {
                     put("method", "ms.remote.control")
                     put("params", JSONObject().apply {
                         put("TypeOfRemote", "SendInputEnd")
                     })
-                }.toString())
-            }.start()
+                }.toString()
+                sendOrFail(ws, end, done)
+            }, 200, TimeUnit.MILLISECONDS)
         }, onResult)
     }
 
     fun launchApp(appId: String, onResult: (Result<Unit>) -> Unit) {
+        val targetIp = ip
         Thread {
-            try {
+            val result = try {
                 val req = Request.Builder()
-                    .url("http://$ip:8001/api/v2/applications/$appId")
+                    .url("http://$targetIp:8001/api/v2/applications/$appId")
                     .post("".toRequestBody(null))
                     .build()
-                client.newCall(req).execute().use { resp ->
-                    if (resp.isSuccessful) onResult(Result.success(Unit))
-                    else onResult(Result.failure(Exception("HTTP ${resp.code}")))
+                httpClient.newCall(req).execute().use { resp ->
+                    if (resp.isSuccessful) Result.success(Unit)
+                    else Result.failure(Exception("HTTP ${resp.code}"))
                 }
             } catch (e: Exception) {
-                onResult(Result.failure(e))
+                Result.failure(e)
             }
+            onResult(result)
         }.start()
     }
 
     fun launchYouTubeVideo(videoId: String, onResult: (Result<Unit>) -> Unit) {
+        val targetIp = ip
         Thread {
-            try {
+            val result = try {
                 // Primary: DIAL on port 8080 (starts playback directly on supported Tizen versions)
                 val dialReq = Request.Builder()
-                    .url("http://$ip:8080/ws/apps/YouTube")
+                    .url("http://$targetIp:8080/ws/apps/YouTube")
                     .post("v=$videoId".toRequestBody("text/plain; charset=utf-8".toMediaType()))
                     .build()
-                try {
-                    client.newCall(dialReq).execute().use { resp ->
-                        if (resp.isSuccessful) {
-                            onResult(Result.success(Unit))
-                            return@Thread
-                        }
+                val dialOk = try {
+                    dialClient.newCall(dialReq).execute().use { it.isSuccessful }
+                } catch (_: Exception) {
+                    false
+                }
+                if (dialOk) {
+                    Result.success(Unit)
+                } else {
+                    // Fallback: REST v2 on port 8001 with metaTag
+                    val body = JSONObject().put("metaTag", "v=$videoId").toString()
+                    val restReq = Request.Builder()
+                        .url("http://$targetIp:8001/api/v2/applications/111299001912")
+                        .post(body.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                        .build()
+                    httpClient.newCall(restReq).execute().use { resp ->
+                        if (resp.isSuccessful) Result.success(Unit)
+                        else Result.failure(Exception("HTTP ${resp.code}"))
                     }
-                } catch (_: Exception) {}
-
-                // Fallback: REST v2 on port 8001 with metaTag
-                val body = JSONObject().put("metaTag", "v=$videoId").toString()
-                val restReq = Request.Builder()
-                    .url("http://$ip:8001/api/v2/applications/111299001912")
-                    .post(body.toRequestBody("application/json; charset=utf-8".toMediaType()))
-                    .build()
-                client.newCall(restReq).execute().use { resp ->
-                    if (resp.isSuccessful) onResult(Result.success(Unit))
-                    else onResult(Result.failure(Exception("HTTP ${resp.code}")))
                 }
             } catch (e: Exception) {
-                onResult(Result.failure(e))
+                Result.failure(e)
             }
+            onResult(result)
         }.start()
     }
 
     fun getVolume(onResult: (Result<Int>) -> Unit) {
+        val targetIp = ip
         Thread {
-            try {
+            val result = try {
                 val soap = """<?xml version="1.0" encoding="utf-8"?>
 <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
   <s:Body>
@@ -311,25 +484,27 @@ class SamsungClient(private val context: Context) {
   </s:Body>
 </s:Envelope>"""
                 val req = Request.Builder()
-                    .url("http://$ip:9197/upnp/control/RenderingControl1")
+                    .url("http://$targetIp:9197/upnp/control/RenderingControl1")
                     .addHeader("SOAPACTION", "\"urn:schemas-upnp-org:service:RenderingControl:1#GetVolume\"")
                     .post(soap.toRequestBody("text/xml; charset=utf-8".toMediaType()))
                     .build()
-                client.newCall(req).execute().use { resp ->
+                httpClient.newCall(req).execute().use { resp ->
                     val body = resp.body?.string() ?: ""
-                    val m = Regex("<CurrentVolume>(\\d+)</CurrentVolume>").find(body)
-                    val v = m?.groupValues?.get(1)?.toIntOrNull() ?: 0
-                    onResult(Result.success(v))
+                    val volume = if (resp.isSuccessful) Reliability.parseVolume(body) else null
+                    if (volume != null) Result.success(volume)
+                    else Result.failure(Exception("TV did not report a volume (HTTP ${resp.code})"))
                 }
             } catch (e: Exception) {
-                onResult(Result.failure(e))
+                Result.failure(e)
             }
+            onResult(result)
         }.start()
     }
 
     fun setVolume(vol: Int, onResult: (Result<Int>) -> Unit) {
+        val targetIp = ip
         Thread {
-            try {
+            val result = try {
                 val clamped = vol.coerceIn(0, 100)
                 val soap = """<?xml version="1.0" encoding="utf-8"?>
 <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
@@ -340,55 +515,57 @@ class SamsungClient(private val context: Context) {
   </s:Body>
 </s:Envelope>"""
                 val req = Request.Builder()
-                    .url("http://$ip:9197/upnp/control/RenderingControl1")
+                    .url("http://$targetIp:9197/upnp/control/RenderingControl1")
                     .addHeader("SOAPACTION", "\"urn:schemas-upnp-org:service:RenderingControl:1#SetVolume\"")
                     .post(soap.toRequestBody("text/xml; charset=utf-8".toMediaType()))
                     .build()
-                client.newCall(req).execute().use { resp ->
-                    if (resp.isSuccessful) onResult(Result.success(clamped))
-                    else onResult(Result.failure(Exception("HTTP ${resp.code}")))
+                httpClient.newCall(req).execute().use { resp ->
+                    if (resp.isSuccessful) Result.success(clamped)
+                    else Result.failure(Exception("HTTP ${resp.code}"))
                 }
             } catch (e: Exception) {
-                onResult(Result.failure(e))
+                Result.failure(e)
             }
+            onResult(result)
         }.start()
     }
 
     fun wakeOnLan(macStr: String = mac, onResult: (Result<Unit>) -> Unit) {
         Thread {
-            try {
+            val result = try {
                 val macBytes = macStr.split(":", "-")
                     .filter { it.isNotEmpty() }
                     .map { it.toInt(16).toByte() }
                     .toByteArray()
                 if (macBytes.size != 6) {
-                    onResult(Result.failure(Exception("No TV MAC address saved yet")))
-                    return@Thread
-                }
-                val packet = ByteArray(6 + 16 * 6)
-                for (i in 0 until 6) packet[i] = 0xFF.toByte()
-                for (i in 0 until 16) System.arraycopy(macBytes, 0, packet, 6 + i * 6, 6)
+                    Result.failure(Exception("No TV MAC address saved yet"))
+                } else {
+                    val packet = ByteArray(6 + 16 * 6)
+                    for (i in 0 until 6) packet[i] = 0xFF.toByte()
+                    for (i in 0 until 16) System.arraycopy(macBytes, 0, packet, 6 + i * 6, 6)
 
-                val targets = wolBroadcastAddresses()
-                if (targets.isEmpty()) {
-                    onResult(Result.failure(Exception("No broadcast address on this network")))
-                    return@Thread
-                }
-                var sent = 0
-                java.net.DatagramSocket().use { sock ->
-                    sock.broadcast = true
-                    for (addr in targets) {
-                        try {
-                            sock.send(java.net.DatagramPacket(packet, packet.size, addr, 9))
-                            sent++
-                        } catch (_: Exception) {}
+                    val targets = wolBroadcastAddresses()
+                    if (targets.isEmpty()) {
+                        Result.failure(Exception("No broadcast address on this network"))
+                    } else {
+                        var sent = 0
+                        java.net.DatagramSocket().use { sock ->
+                            sock.broadcast = true
+                            for (addr in targets) {
+                                try {
+                                    sock.send(java.net.DatagramPacket(packet, packet.size, addr, 9))
+                                    sent++
+                                } catch (_: Exception) {}
+                            }
+                        }
+                        if (sent > 0) Result.success(Unit)
+                        else Result.failure(Exception("Wake packet could not be sent"))
                     }
                 }
-                if (sent > 0) onResult(Result.success(Unit))
-                else onResult(Result.failure(Exception("Wake packet could not be sent")))
             } catch (e: Exception) {
-                onResult(Result.failure(e))
+                Result.failure(e)
             }
+            onResult(result)
         }.start()
     }
 
