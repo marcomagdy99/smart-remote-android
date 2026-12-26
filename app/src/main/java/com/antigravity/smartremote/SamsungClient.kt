@@ -7,6 +7,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.security.SecureRandom
+import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -22,6 +23,7 @@ private typealias WsAction = (WebSocket, (Result<Unit>) -> Unit) -> Unit
 
 class SamsungClient(private val context: Context) {
     private val prefs = context.getSharedPreferences("remote_prefs", Context.MODE_PRIVATE)
+    private val secretStore = SecretStore(context)
 
     var ip: String
         get() = prefs.getString("tv_ip", "192.168.1.2") ?: "192.168.1.2"
@@ -33,17 +35,16 @@ class SamsungClient(private val context: Context) {
             closeWs(Exception("TV address changed"))
             if (changed) {
                 mac = ""
-                prefs.edit().remove("tv_mac").apply()
                 fetchMacIfMissing(force = true)
             }
         }
 
     var mac: String
-        get() = prefs.getString("tv_mac", "") ?: ""
-        private set(value) = prefs.edit().putString("tv_mac", value).apply()
+        get() = secretStore.get("tv_mac")
+        private set(value) { secretStore.put("tv_mac", value) }
 
     fun fetchMacIfMissing(force: Boolean = false) {
-        if (!force && prefs.contains("tv_mac")) return
+        if (!force && mac.isNotEmpty()) return
         val targetIp = ip
         Thread {
             try {
@@ -60,19 +61,58 @@ class SamsungClient(private val context: Context) {
     }
 
     private var token: String
-        get() = prefs.getString("tv_token", "") ?: ""
-        set(value) = prefs.edit().putString("tv_token", value).apply()
+        get() = secretStore.get("tv_token")
+        set(value) { secretStore.put("tv_token", value) }
+
+    // TOFU certificate pin, per TV address. The fingerprint itself is not a secret.
+    private fun storedPin(targetIp: String): String? =
+        prefs.getString("tv_cert_pin_$targetIp", null)
+
+    /** Explicit re-pairing: forget the pinned certificate and the pairing token. */
+    fun resetPairing() {
+        prefs.edit().remove("tv_cert_pin_$ip").apply()
+        token = ""
+        closeWs(Exception("TV pairing reset"))
+    }
+
+    @Volatile private var connectingIp: String? = null
+    @Volatile private var candidateFingerprint: String? = null
 
     private val client: OkHttpClient by lazy {
+        // Samsung TVs present a self-signed certificate, so chain validation cannot work.
+        // Instead the first successfully paired certificate is pinned (TOFU) and later
+        // connections must present the same one; a different certificate is rejected with
+        // a clear message and the user re-pairs explicitly from Settings.
         val trustAll = arrayOf<TrustManager>(object : X509TrustManager {
             override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
-            override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {}
+            override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {
+                val leaf = chain.firstOrNull()
+                    ?: throw CertificateException("TV presented no certificate")
+                val fingerprint = SecurityPolicy.fingerprint(leaf.encoded)
+                val target = connectingIp ?: ip
+                when (SecurityPolicy.certDecision(storedPin(target), fingerprint)) {
+                    SecurityPolicy.CertDecision.REJECT_MISMATCH -> throw CertificateException(
+                        "TV certificate changed. If you reset or replaced the TV, " +
+                            "use Reset TV Pairing in Settings, then pair again."
+                    )
+                    else -> candidateFingerprint = fingerprint
+                }
+            }
             override fun getAcceptedIssuers(): Array<X509Certificate> = arrayOf()
         })
         val ssl = SSLContext.getInstance("TLS").apply { init(null, trustAll, SecureRandom()) }
         OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val url = chain.request().url
+                if (!SecurityPolicy.isCleartextAllowed(url.scheme, url.host)) {
+                    throw java.io.IOException(
+                        "Cleartext HTTP is only allowed to LAN devices, not ${url.host}"
+                    )
+                }
+                chain.proceed(chain.request())
+            }
             .sslSocketFactory(ssl.socketFactory, trustAll[0] as X509TrustManager)
-            .hostnameVerifier { _, _ -> true }
+            .hostnameVerifier { hostname, _ -> hostname == (connectingIp ?: ip) }
             .connectTimeout(5, TimeUnit.SECONDS)
             .readTimeout(0, TimeUnit.MILLISECONDS)
             .pingInterval(20, TimeUnit.SECONDS)
@@ -232,6 +272,8 @@ class SamsungClient(private val context: Context) {
             return
         }
 
+        connectingIp = targetIp
+        candidateFingerprint = null
         val ws = client.newWebSocket(req, object : WebSocketListener() {
             override fun onMessage(webSocket: WebSocket, text: String) {
                 val json = try {
@@ -246,6 +288,12 @@ class SamsungClient(private val context: Context) {
                         val toRun: List<PendingRequests.Entry<WsAction>>
                         synchronized(wsLock) {
                             if (sharedWs !== webSocket) return
+                            // Pairing confirmed by the TV: pin the certificate it presented.
+                            candidateFingerprint?.let { fp ->
+                                if (storedPin(targetIp) == null) {
+                                    prefs.edit().putString("tv_cert_pin_$targetIp", fp).apply()
+                                }
+                            }
                             wsConnected = true
                             toRun = pending.drainGeneration(generation)
                         }

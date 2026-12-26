@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  The TV/receiver speak plain HTTP on the home LAN only (REST 8001, DIAL 8080, UPnP 9197).
+  Android's network security config matches exact hosts and cannot express private IP
+  ranges, and the TV address is user-configured, so cleartext cannot be narrowed here
+  without breaking LAN control. The narrowing is enforced in code instead:
+  SecurityPolicy.isCleartextAllowed rejects every HTTP request whose host is not a
+  private/link-local/loopback address, on all HTTP paths (OkHttp interceptor + probe).
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

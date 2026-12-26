@@ -918,6 +918,24 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 toast("Saved")
             }
         ))
+        card.addView(makeRow(
+            makeActionBtn("Reset TV Pairing", btnDark, Color.parseColor("#F87171")) {
+                AlertDialog.Builder(this)
+                    .setTitle("Reset TV Pairing?")
+                    .setMessage(
+                        "Forgets the pinned TV certificate and pairing token. " +
+                            "Use this after resetting or replacing the TV; " +
+                            "the next connection pairs again and pins the new certificate."
+                    )
+                    .setPositiveButton("Reset") { _, _ ->
+                        tv.resetPairing()
+                        toast("TV pairing reset — next key press pairs again")
+                    }
+                    .setNegativeButton("Cancel", null)
+                    .show()
+            },
+            makeActionBtn("Diagnostics", btnDark, cyan) { runDiagnostics() }
+        ))
         card.addView(TextView(this).apply {
             text = "Pinned Channels Backup"; textSize = 12f; setTextColor(textMuted)
             setPadding(0, dp(8), 0, dp(6))
@@ -2150,6 +2168,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         senator.getStreamUrl(serviceId) { res ->
             runOnUiThread {
                 res.onSuccess { url ->
+                    if (!SecurityPolicy.isAllowedStreamUrl(url)) {
+                        toast("Stream blocked: unsupported URL from receiver")
+                        return@onSuccess
+                    }
                     try {
                         val intent = Intent(Intent.ACTION_VIEW).apply {
                             setDataAndType(android.net.Uri.parse(url), "video/*")
@@ -2412,10 +2434,15 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             "🔒", Color.parseColor("#F59E0B"), Color.parseColor("#2B2316"),
             "Lock / Unlock", "Toggle parental lock with PIN"
         ) {
-            val inp = EditText(this).apply { setText("0000"); hint = "Receiver PIN" }
+            val inp = EditText(this).apply {
+                hint = "Receiver PIN"
+                inputType = android.text.InputType.TYPE_CLASS_NUMBER or
+                    android.text.InputType.TYPE_NUMBER_VARIATION_PASSWORD
+            }
             AlertDialog.Builder(this).setTitle("Lock / Unlock Channel").setView(inp)
                 .setPositiveButton("Toggle Lock") { _, _ ->
-                    val pin = inp.text.toString().trim().ifEmpty { "0000" }
+                    val pin = inp.text.toString().trim()
+                    if (pin.isEmpty()) { toast("Enter the receiver PIN"); return@setPositiveButton }
                     senator.toggleLockChannel(c.id, pin) { r ->
                         runOnUiThread {
                             toast(if (r.isSuccess) "Lock toggled" else "Error: ${r.exceptionOrNull()?.message}")
@@ -2767,6 +2794,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     /** A Samsung TV answers its REST API on 8001 and names itself in the device block. */
     private fun probeTvApi(host: String): Boolean {
+        if (!SecurityPolicy.isPrivateLanHost(host)) return false
         return try {
             val conn = java.net.URL("http://$host:8001/api/v2/").openConnection() as java.net.HttpURLConnection
             conn.connectTimeout = 400

@@ -354,7 +354,7 @@ class SenatorClient(context: Context) {
         sendEditReq(j, onResult)
     }
 
-    fun toggleLockChannel(serviceId: String, pin: String = "0000", onResult: (Result<Unit>) -> Unit) {
+    fun toggleLockChannel(serviceId: String, pin: String, onResult: (Result<Unit>) -> Unit) {
         executor.execute {
             try {
                 val pinReq = JSONObject().apply {
