@@ -166,6 +166,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         setContentView(outer)
         switchNav(0)
         refreshStatus()
+        tv.prewarm()
         if (prefs.getBoolean("notif_remote_enabled", false)) RemoteNotifHelper.show(this)
         // Restore a TV volume ducked for a call that ended while we were not running.
         CallMuteController.reconcile(this)
@@ -735,7 +736,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         card.addView(makeRow(
             makeActionBtn("EPG", btnDark, cyan) { showCurrentEpg() },
             makeActionBtn("🔎 EPG", btnDark, purple) { showEpgSearchSheet() },
-            makeActionBtn("Now & Next", btnDark, cyan) { showNowAndNextDialog() },
+            makeActionBtn("Now & Next", btnDark, cyan) { showNowAndNextDialog() }
+        ))
+        card.addView(makeRow(
             makeActionBtn("Signal", btnDark, textLight) { showSignalDialog() },
             makeActionBtn("TPs", btnDark, textLight) { showTransponders() },
             makeActionBtn("Backup", btnDark, textLight) { backupChannelsDb() }

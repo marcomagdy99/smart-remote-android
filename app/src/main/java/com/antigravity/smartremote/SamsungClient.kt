@@ -50,9 +50,9 @@ class SamsungClient(
         private set(value) { secretStore.put("tv_mac", value) }
 
     fun fetchMacIfMissing(force: Boolean = false) {
-        if (!force && mac.isNotEmpty()) return
         val targetIp = ip
         Thread {
+            if (!force && mac.isNotEmpty()) return@Thread
             try {
                 val req = Request.Builder().url("http://$targetIp:8001/api/v2/").get().build()
                 httpClient.newCall(req).execute().use { resp ->
@@ -63,6 +63,14 @@ class SamsungClient(
                     if (ip == targetIp && m.matches(Regex("^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$"))) mac = m
                 }
             } catch (_: Exception) {}
+        }.start()
+    }
+
+    /** Proactively open the paired TV WebSocket on launch so the first button tap is instant. */
+    fun prewarm() {
+        Thread {
+            if (token.isEmpty()) return@Thread
+            withWebSocket({ _, done -> done(Result.success(Unit)) }, {})
         }.start()
     }
 

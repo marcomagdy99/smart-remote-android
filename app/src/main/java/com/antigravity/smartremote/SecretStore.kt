@@ -29,11 +29,17 @@ class SecretStore(context: Context) {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val legacy: SharedPreferences =
         context.getSharedPreferences(LEGACY_PREFS_NAME, Context.MODE_PRIVATE)
+    private val cache = java.util.concurrent.ConcurrentHashMap<String, String>()
+    @Volatile private var cachedKey: SecretKey? = null
 
     fun get(key: String): String {
+        cache[key]?.let { return it }
         secrets.getString(encKey(key), null)?.let { stored ->
             val plain = decrypt(stored)
-            if (plain != null) return plain
+            if (plain != null) {
+                cache[key] = plain
+                return plain
+            }
             // Undecryptable (key gone/invalidated): drop it rather than guess.
             secrets.edit().remove(encKey(key)).apply()
             return ""
@@ -55,41 +61,49 @@ class SecretStore(context: Context) {
     /** Returns true when the value was stored encrypted. Empty value clears the secret. */
     fun put(key: String, value: String): Boolean {
         if (value.isEmpty()) {
+            cache.remove(key)
             secrets.edit().remove(encKey(key)).apply()
             legacy.edit().remove(key).apply()
             return true
         }
         val stored = encrypt(value) ?: return false
+        cache[key] = value
         secrets.edit().putString(encKey(key), stored).apply()
         legacy.edit().remove(key).apply()
         return true
     }
 
     fun clear(key: String) {
+        cache.remove(key)
         secrets.edit().remove(encKey(key)).apply()
         legacy.edit().remove(key).apply()
     }
 
     private fun encKey(key: String) = "${key}_enc"
 
-    private fun secretKey(): SecretKey? = try {
-        val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        (keyStore.getEntry(KEY_ALIAS, null) as? KeyStore.SecretKeyEntry)?.secretKey
-            ?: KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
-                .apply {
-                    init(
-                        KeyGenParameterSpec.Builder(
-                            KEY_ALIAS,
-                            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+    private fun secretKey(): SecretKey? {
+        cachedKey?.let { return it }
+        return try {
+            val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+            val k = (keyStore.getEntry(KEY_ALIAS, null) as? KeyStore.SecretKeyEntry)?.secretKey
+                ?: KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+                    .apply {
+                        init(
+                            KeyGenParameterSpec.Builder(
+                                KEY_ALIAS,
+                                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+                            )
+                                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                                .setKeySize(256)
+                                .build()
                         )
-                            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                            .setKeySize(256)
-                            .build()
-                    )
-                }.generateKey()
-    } catch (_: Exception) {
-        null
+                    }.generateKey()
+            cachedKey = k
+            k
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun encrypt(plain: String): String? {

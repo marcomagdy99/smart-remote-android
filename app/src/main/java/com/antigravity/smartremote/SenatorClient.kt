@@ -493,6 +493,11 @@ class SenatorClient(context: Context) {
                     val to = minOf(total - 1, from + step - 1)
                     val req = "{\"request\":\"0\",\"FromIndex\":\"$from\",\"ToIndex\":\"$to\"}"
                     val chunk = sendJsonReqSync(req, 200, 1600)
+                        ?: run {
+                            // One retry for transient Wi-Fi jitter before failing the whole load.
+                            Thread.sleep(120)
+                            sendJsonReqSync(req, 300, 2800)
+                        }
                     if (chunk == null) {
                         // A skipped chunk used to be cached as if it were the whole list, and the
                         // short list then became the truth on the next launch.

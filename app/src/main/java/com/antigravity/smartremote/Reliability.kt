@@ -97,33 +97,42 @@ object Reliability {
      * end, so the Adler-32 check never passes), or when the output exceeds [maxOutBytes].
      */
     fun inflateComplete(raw: ByteArray, maxOutBytes: Int = MAX_BINARY_BYTES): ByteArray? {
-        var start = -1
-        for (i in 0 until raw.size - 1) {
-            if (isZlibHeader(raw[i].toInt() and 0xFF, raw[i + 1].toInt() and 0xFF)) {
-                start = i
+        // Skip the 16-byte GCDH frame header when present so metadata bytes cannot masquerade
+        // as a zlib header (e.g. a random CM=8 pair whose checksum happens to divide by 31).
+        var scanFrom = 0
+        for (i in 0..(raw.size - SenatorProtocol.FRAME_HEADER_SIZE)) {
+            if (raw[i] == 'G'.code.toByte() && raw[i + 1] == 'C'.code.toByte() &&
+                raw[i + 2] == 'D'.code.toByte() && raw[i + 3] == 'H'.code.toByte()
+            ) {
+                scanFrom = i + SenatorProtocol.FRAME_HEADER_SIZE
                 break
             }
         }
-        if (start < 0) return null
-        val inflater = Inflater()
-        try {
-            inflater.setInput(raw, start, raw.size - start)
-            val out = ByteArrayOutputStream()
-            val buf = ByteArray(8192)
-            while (!inflater.finished()) {
-                val count = try {
-                    inflater.inflate(buf)
-                } catch (_: DataFormatException) {
-                    return null
+        for (start in scanFrom until raw.size - 1) {
+            if (!isZlibHeader(raw[start].toInt() and 0xFF, raw[start + 1].toInt() and 0xFF)) continue
+            val inflater = Inflater()
+            try {
+                inflater.setInput(raw, start, raw.size - start)
+                val out = ByteArrayOutputStream()
+                val buf = ByteArray(8192)
+                var failed = false
+                while (!inflater.finished()) {
+                    val count = try {
+                        inflater.inflate(buf)
+                    } catch (_: DataFormatException) {
+                        failed = true
+                        break
+                    }
+                    if (count == 0) { failed = true; break }
+                    out.write(buf, 0, count)
+                    if (out.size() > maxOutBytes) return null
                 }
-                if (count == 0) return null // truncated: needs more input than arrived
-                out.write(buf, 0, count)
-                if (out.size() > maxOutBytes) return null
+                if (!failed) return out.toByteArray()
+            } finally {
+                inflater.end()
             }
-            return out.toByteArray()
-        } finally {
-            inflater.end()
         }
+        return null
     }
 
     /**
