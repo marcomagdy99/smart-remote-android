@@ -62,8 +62,10 @@ class SenatorClient(context: Context) {
         "SAT" to 30,
         "SUBTITLE" to 31,
         "FAV" to 33,
-        "VOL_UP" to 35, "RIGHT" to 35,
-        "VOL_DOWN" to 36, "LEFT" to 36,
+        "VOL_UP" to 35,
+        "VOL_DOWN" to 36,
+        "LEFT" to 3,
+        "RIGHT" to 4,
         "PAGE_DOWN" to 37,
         "PAGE_UP" to 38,
         "FIND" to 39,
@@ -78,7 +80,7 @@ class SenatorClient(context: Context) {
         "CH_DOWN" to 70,
         "EXIT" to 7,
         "APPS" to 76,
-        "OK" to 77,
+        "OK" to 5,
         "YOUTUBE" to 81
     )
 
