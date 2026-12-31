@@ -241,9 +241,12 @@ class SenatorClient(context: Context) {
     }
 
     /**
-     * Whether a reply says the receiver carried the request out. The receiver reports that with
-     * "success":"1" (as it does for request 1009) or with "Data":"1" (as it does for the PIN
-     * check on 1056); a reply carrying neither flag is treated as a rejection.
+     * Whether a reply says the receiver carried the request out.
+     *
+     * Verified against G-MScreen captures on Senator BLACK AI:
+     * - 1001 (rename), 1003 (lock), 1004 (fav), 1005 (move) reply with [{"Command":""}].
+     * - 1056 (PIN) replies with [{"Data":"1"}] on match / [{"Data":"0"}] on wrong PIN.
+     * - 1009 (stream) replies with [{"success":"1","url":"..."}].
      */
     private fun replySucceeded(arr: JSONArray?): Boolean {
         val obj = arr?.optJSONObject(0) ?: return false
@@ -251,7 +254,7 @@ class SenatorClient(context: Context) {
             val v = obj.optString(key, "")
             if (v.isNotEmpty()) return v == "1" || v.equals("true", ignoreCase = true)
         }
-        return false
+        return obj.has("Command")
     }
 
     fun sendKey(keyName: String, onResult: (Result<Unit>) -> Unit) {
